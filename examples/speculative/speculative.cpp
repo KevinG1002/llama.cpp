@@ -55,6 +55,11 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    if (params.speculative.draft.sampling == COMMON_SPECULATIVE_SAMPLING_ZERO_ENTROPY) {
+        LOG_ERR("%s: zero-entropy draft sampling is not supported by this example, use llama-server\n", __func__);
+        return 1;
+    }
+
     if (params.speculative.draft.mparams.path.empty()) {
         LOG_ERR("%s: --model-draft is required\n", __func__);
         return 1;

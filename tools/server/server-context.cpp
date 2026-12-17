@@ -159,6 +159,7 @@ struct server_batch {
         bool is_prompt; // for stats tracking
         int32_t decision_order = 0;
         int32_t i_embd = -1; // row in embd, -1 if this is a token
+        std::vector<llama_seq_id> seq_ids = {}; // sequences of a draft tree entry, empty = only id_slot
     };
     std::vector<token> tokens;
     int32_t n_tokens_alloc = 0;
@@ -233,6 +234,11 @@ struct server_batch {
         tokens[idx].output = output;
     }
 
+    void set_seq_ids(int32_t idx, std::vector<llama_seq_id> seq_ids) {
+        GGML_ASSERT(idx >= 0 && idx < (int32_t)tokens.size());
+        tokens[idx].seq_ids = std::move(seq_ids);
+    }
+
     void set_decision_order(int32_t idx, int32_t order) {
         GGML_ASSERT(idx >= 0 && idx < (int32_t)tokens.size());
         tokens[idx].decision_order = order;
@@ -248,6 +254,8 @@ struct server_batch {
             const auto & t = tokens[i];
             if (t.i_embd >= 0) {
                 view.add_embd({ embd.data() + (size_t) t.i_embd * n_embd, 1, (size_t) n_embd }, t.pos.data(), t.id_slot, t.output);
+            } else if (!t.seq_ids.empty()) {
+                view.add(t.token, t.pos[0], t.seq_ids, t.output);
             } else {
                 view.add(t.token, t.pos[0], t.id_slot, t.output);
             }
@@ -301,6 +309,10 @@ struct server_slot {
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
+
+    // zero-entropy drafts: parent of each token in spec_draft if it is a tree, empty if each token follows the previous one
+    std::vector<int32_t> spec_parents;
+    common_speculative_tree_seqs spec_tree_seqs;
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
@@ -439,6 +451,8 @@ struct server_slot {
             spec_draft.clear();
             spec_i_batch.clear();
             spec_ckpt.clear();
+            spec_parents.clear();
+            spec_tree_seqs.clear();
         }
         generated_tokens.clear();
         generated_token_probs.clear();
@@ -643,6 +657,28 @@ struct server_slot {
             }
 
             auto pos0 = prompt.tokens.pos_next();
+
+            if (!spec_parents.empty()) {
+                auto seq_ids = spec_tree_seqs.begin(spec_parents);
+
+                std::vector<llama_pos> pos(spec_draft.size() + 1, pos0);
+
+                add_ok &= batch.add(id, sampled, pos0, true, false);
+                for (size_t i = 0; i < spec_draft.size(); i++) {
+                    pos[i + 1] = pos[spec_parents[i] + 1] + 1;
+                    add_ok &= batch.add(id, spec_draft[i], pos[i + 1], true, false);
+                }
+
+                GGML_ASSERT(add_ok && "batch must be large enough to hold the sampled token and the draft tree");
+
+                for (size_t i = 0; i < seq_ids.size(); i++) {
+                    batch.set_seq_ids(spec_i_batch[i], std::move(seq_ids[i]));
+                }
+
+                // only the accepted path is added to the prompt, after verification
+                prompt.tokens.push_back(tok_track);
+                return;
+            }
 
             add_ok &= batch.add(id, sampled, pos0++, true, false);
             for (auto token : spec_draft) {
@@ -1201,6 +1237,57 @@ private:
         return true;
     }
 
+    // adjust params_base for zero-entropy drafts, call before the target context is created
+    bool init_spec_ze() {
+        const int32_t n_max = params_base.speculative.draft.n_max;
+
+        const auto & types = params_base.speculative.types;
+        if (std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) == types.end()) {
+            SRV_ERR("%s", "zero-entropy draft sampling requires --spec-type draft-dflash\n");
+            return false;
+        }
+        if (params_base.speculative.has_synth()) {
+            SRV_ERR("%s", "zero-entropy draft sampling cannot be combined with synthetic acceptance\n");
+            return false;
+        }
+        if (n_max < 1) {
+            SRV_ERR("%s", "zero-entropy draft sampling requires --spec-draft-n-max >= 1\n");
+            return false;
+        }
+
+        const int64_t n_seq = (int64_t) params_base.n_parallel * n_max;
+        if (n_seq > (int64_t) llama_max_parallel_sequences()) {
+            SRV_ERR("zero-entropy draft sampling needs %" PRId64 " sequences (n_parallel * n_max), but at most %zu are supported\n",
+                    n_seq, llama_max_parallel_sequences());
+            return false;
+        }
+        if (n_seq + params_base.n_parallel > params_base.n_batch) {
+            SRV_ERR("zero-entropy draft sampling needs a batch size of at least %" PRId64 " (n_parallel * (n_max + 1))\n",
+                    n_seq + params_base.n_parallel);
+            return false;
+        }
+
+        // in the worst case each node of the tree is a leaf, one of them uses the sequence of the slot
+        params_base.n_seq_extra = params_base.n_parallel * (n_max - 1);
+
+        if (!params_base.kv_unified) {
+            SRV_WRN("%s", "zero-entropy draft sampling requires a unified KV cache, enabling it\n");
+            params_base.kv_unified = true;
+        }
+
+        // cells that are shared by the branches of a tree are never reused by a SWA cache, so it would run full
+        params_base.swa_full = true;
+
+        if (params_base.sampling.backend_sampling) {
+            SRV_WRN("%s", "backend sampling is not supported with zero-entropy draft sampling, disabling it\n");
+            params_base.sampling.backend_sampling = false;
+        }
+
+        params_base.sampling.tape = true;
+
+        return true;
+    }
+
     // load the model and initialize llama_context
     // this may also be called to resume from sleeping state
     bool load_model(common_params & params) {
@@ -1211,6 +1298,13 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+
+        const bool spec_ze = params_base.speculative.draft.sampling == COMMON_SPECULATIVE_SAMPLING_ZERO_ENTROPY;
+        const bool split_ctx = spec_ze && !params_base.kv_unified;
+        if (spec_ze && !init_spec_ze()) {
+            return false;
+        }
+
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
@@ -1331,6 +1425,11 @@ private:
 
         n_ctx = llama_n_ctx(ctx_tgt);
 
+        // the unified cache was not requested, so keep the slots from using the context of each other
+        if (split_ctx && params_base.kv_unified_per_slot <= 0) {
+            params_base.kv_unified_per_slot = n_ctx / params_base.n_parallel;
+        }
+
         add_bos_token = llama_vocab_get_add_bos(vocab);
 
         if (has_spec) {
@@ -1432,8 +1531,12 @@ private:
         if (llama_model_n_swa(model_tgt) == 0) {
             if (params_base.swa_full) {
                 params_base.swa_full = false;
-                SRV_WRN("%s\n", "swa_full is not supported by this model, it will be disabled");
+                if (!spec_ze) {
+                    SRV_WRN("%s\n", "swa_full is not supported by this model, it will be disabled");
+                }
             }
+        } else if (spec_ze) {
+            SRV_WRN("%s", "zero-entropy draft sampling uses a full-size SWA cache (see --swa-full), this needs more memory\n");
         }
 
         n_swa = params_base.swa_full ? 0 : llama_model_n_swa(model_tgt);
@@ -1481,6 +1584,17 @@ private:
             SRV_TRC("%s", "speculative decoding will use checkpoints\n");
         }
 
+        if (spec_ze) {
+            if ((int32_t) llama_n_seq_max(ctx_tgt) != params_base.n_parallel + params_base.n_seq_extra) {
+                SRV_ERR("%s", "zero-entropy draft sampling does not support models that need extra sequences (e.g. classifier-free guidance)\n");
+                return false;
+            }
+            if (!common_context_can_branch(ctx_tgt)) {
+                SRV_ERR("%s", "zero-entropy draft sampling is not supported by this context: it cannot decode a tree (e.g. recurrent or hybrid model)\n");
+                return false;
+            }
+        }
+
         // setup slots
         SRV_INF("initializing, n_slots = %d, n_ctx_slot = %d, kv_unified = '%s'\n",
                 params_base.n_parallel, n_ctx_slot(), params_base.kv_unified ? "true" : "false");
@@ -1496,7 +1610,7 @@ private:
                 spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
             } catch (const std::exception & e) {
                 SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
-                if (params_base.speculative.has_synth()) {
+                if (params_base.speculative.has_synth() || spec_ze) {
                     return false;
                 }
             }
@@ -1528,6 +1642,11 @@ private:
             slot.mem.init(ctx_tgt, ctx_dft);
             slot.spec    = spec.get();
             slot.n_ctx   = n_ctx_slot();
+
+            if (spec_ze) {
+                const int32_t n_extra = params_base.n_seq_extra / params_base.n_parallel;
+                slot.spec_tree_seqs = common_speculative_tree_seqs(ctx_tgt, slot.id, params_base.n_parallel + i*n_extra, n_extra);
+            }
 
             slot.mctx                   = mctx;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
@@ -3821,6 +3940,8 @@ private:
 
                 SLT_WRN(slot, "slot context shift, n_keep = %d, n_left = %d, n_discard = %d\n", n_keep, n_left, n_discard);
 
+                slot.spec_tree_seqs.clear();
+
                 slot.mem.seq_rm (slot.id, n_keep            , n_keep + n_discard);
                 slot.mem.seq_add(slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
 
@@ -3904,19 +4025,22 @@ private:
                         }
 
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        slot.spec_parents.clear();
 
                         const bool spec_reject = slot.use_spec_rejection();
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
-                            /* .drafting = */ true,
-                            /* .n_max    = */ n_draft_max,
-                            /* .pos0     = */ slot.prompt.tokens.pos_next(),
-                            /* .id_last  = */ slot.sampled,
-                            /* .prompt   = */ &slot.spec_prompt,
-                            /* .result   = */ &slot.spec_draft,
-                            /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
-                            /* .temp     = */ slot.task->params.sampling.temp,
-                            /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .drafting       = */ true,
+                            /* .n_max          = */ n_draft_max,
+                            /* .pos0           = */ slot.prompt.tokens.pos_next(),
+                            /* .id_last        = */ slot.sampled,
+                            /* .prompt         = */ &slot.spec_prompt,
+                            /* .result         = */ &slot.spec_draft,
+                            /* .result_q       = */ spec_reject ? &slot.spec_draft_q : nullptr,
+                            /* .temp           = */ slot.task->params.sampling.temp,
+                            /* .seed           = */ slot.task->params.sampling.seed,
+                            /* .result_parents = */ &slot.spec_parents,
+                            /* .smpl           = */ slot.smpl.get(),
                         };
 
                         drafting.push_back(&slot);
@@ -4949,12 +5073,15 @@ private:
 
             GGML_ASSERT(n_draft > 0);
 
+            const bool is_tree = !slot.spec_parents.empty();
+
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
 
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                // trees need no checkpoints, see init_spec_ze()
+                common_sampler_ptr smpl_save(is_tree ? nullptr : common_sampler_clone(slot.smpl.get()));
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -4969,6 +5096,23 @@ private:
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
+                } else if (is_tree) {
+                    std::vector<int32_t> path;
+                    accepted = common_sampler_sample_and_accept_tree(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_parents, path);
+
+                    // from here on only the root and the accepted path matter
+                    std::vector<int32_t> idxs = { spec_i_batch[0] };
+                    for (const int32_t i : path) {
+                        idxs.push_back(spec_i_batch[i + 1]);
+                    }
+                    spec_i_batch = std::move(idxs);
+
+                    if (!common_speculative_process_path(spec.get(), batch.view, slot.id, spec_i_batch)) {
+                        throw std::runtime_error("failed to process the accepted path of the draft tree");
+                    }
+
+                    slot.spec_tree_seqs.end(path, slot.prompt.tokens.pos_next() - 1);
+                    slot.spec_parents.clear();
                 } else if (slot.spec_is_replay && slot.use_spec_rejection()) {
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else if (use_rejection) {
@@ -5047,8 +5191,10 @@ private:
                 n_accepted_per_pos[i]++;
             }
 
-            // add accepted tokens to the prompt
-            slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
+            // add accepted tokens to the prompt, a tree was not added to it
+            if (!is_tree) {
+                slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
+            }
             slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
 
             slot.sampled = ids.back(); // last accepted token

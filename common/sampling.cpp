@@ -109,6 +109,125 @@ struct ring_buffer {
     std::vector<T> data;
 };
 
+// splitmix64 finalizer
+static uint64_t tape_mix(uint64_t x) {
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+}
+
+double common_sampler_tape::log_u(int64_t t, llama_token id) const {
+    const uint64_t gamma = 0x9e3779b97f4a7c15ull;
+
+    uint64_t h = tape_mix((uint64_t) seed + gamma);
+    h = tape_mix(h + ((uint64_t) t  + 1)*gamma);
+    h = tape_mix(h + ((uint64_t) id + 1)*gamma);
+
+    // 52 bits + 0.5 is exact in a double, so u is never 0 or 1
+    return std::log(((double) (h >> 12) + 0.5)*0x1.0p-52);
+}
+
+struct common_sampler_tape_ctx {
+    const uint32_t seed; // as requested, can be LLAMA_DEFAULT_SEED
+
+    common_sampler_tape tape;
+};
+
+static const char * common_sampler_tape_name(const struct llama_sampler * /*smpl*/) {
+    return "tape";
+}
+
+static void common_sampler_tape_accept(struct llama_sampler * smpl, llama_token /*token*/) {
+    ((common_sampler_tape_ctx *) smpl->ctx)->tape.pos++;
+}
+
+static void common_sampler_tape_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
+    const auto & tape = ((const common_sampler_tape_ctx *) smpl->ctx)->tape;
+
+    cur_p->selected = -1;
+
+    if (cur_p->size == 0) {
+        return;
+    }
+
+    float max_l = cur_p->data[0].logit;
+    for (size_t i = 1; i < cur_p->size; ++i) {
+        max_l = std::max(max_l, cur_p->data[i].logit);
+    }
+
+    double sum  = 0.0;
+    double best = -INFINITY;
+
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        auto & cur = cur_p->data[i];
+
+        const double p = std::exp((double) cur.logit - max_l);
+
+        cur.p = p;
+        sum  += p;
+
+        if (!(p > 0.0)) {
+            continue;
+        }
+
+        // p is not normalized yet, a common factor does not change the argmax
+        const double score = tape.log_u(tape.pos, cur.id)/p;
+
+        if (cur_p->selected < 0 || score > best || (score == best && cur.id < cur_p->data[cur_p->selected].id)) {
+            best = score;
+            cur_p->selected = i;
+        }
+    }
+
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        cur_p->data[i].p /= sum;
+    }
+}
+
+static void common_sampler_tape_reset(struct llama_sampler * smpl) {
+    auto * ctx = (common_sampler_tape_ctx *) smpl->ctx;
+
+    ctx->tape.seed = ctx->seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : ctx->seed;
+    ctx->tape.pos  = 0;
+}
+
+static struct llama_sampler * common_sampler_tape_clone(const struct llama_sampler * smpl);
+
+static void common_sampler_tape_free(struct llama_sampler * smpl) {
+    delete (common_sampler_tape_ctx *) smpl->ctx;
+}
+
+static void common_sampler_tape_copy_state(const struct llama_sampler * src, struct llama_sampler * dst) {
+    ((common_sampler_tape_ctx *) dst->ctx)->tape = ((const common_sampler_tape_ctx *) src->ctx)->tape;
+}
+
+static struct llama_sampler_i common_sampler_tape_i = {
+    /* .name              = */ common_sampler_tape_name,
+    /* .accept            = */ common_sampler_tape_accept,
+    /* .apply             = */ common_sampler_tape_apply,
+    /* .reset             = */ common_sampler_tape_reset,
+    /* .clone             = */ common_sampler_tape_clone,
+    /* .free              = */ common_sampler_tape_free,
+    /* .backend_init      = */ nullptr,
+    /* .backend_accept    = */ nullptr,
+    /* .backend_apply     = */ nullptr,
+    /* .backend_set_input = */ nullptr,
+    /* .backend_reset     = */ nullptr,
+    /* .copy_state        = */ common_sampler_tape_copy_state,
+};
+
+static struct llama_sampler * common_sampler_tape_clone(const struct llama_sampler * smpl) {
+    return llama_sampler_init(&common_sampler_tape_i, new common_sampler_tape_ctx(*(const common_sampler_tape_ctx *) smpl->ctx));
+}
+
+struct llama_sampler * common_sampler_init_tape(uint32_t seed) {
+    auto * result = llama_sampler_init(&common_sampler_tape_i, new common_sampler_tape_ctx { seed, {} });
+
+    common_sampler_tape_reset(result);
+
+    return result;
+}
+
 struct common_sampler {
     common_params_sampling params;
 
@@ -403,7 +522,8 @@ struct common_sampler * common_sampler_init(
             const bool greedy = params.n_probs == 0 && !params.samplers.empty() &&
                 ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
                  (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
-            samplers.push_back(greedy ? llama_sampler_init_greedy() : llama_sampler_init_dist(params.seed));
+            samplers.push_back(greedy ? llama_sampler_init_greedy() :
+                          params.tape ? common_sampler_init_tape(params.seed) : llama_sampler_init_dist(params.seed));
         }
     } else if (params.mirostat == 1) {
         samplers.push_back(llama_sampler_init_temp(params.temp));
@@ -427,6 +547,12 @@ struct common_sampler * common_sampler_init(
 
     if (rbudget && params.backend_sampling) {
         LOG_WRN("%s: backend sampling is not compatible with reasoning budget, disabling\n", __func__);
+
+        params.backend_sampling = false;
+    }
+
+    if (params.tape && params.backend_sampling) {
+        LOG_WRN("%s: backend sampling is not compatible with the random tape, disabling\n", __func__);
 
         params.backend_sampling = false;
     }
@@ -721,6 +847,46 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     return result;
 }
 
+std::vector<llama_token> common_sampler_sample_and_accept_tree(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<int32_t> & parents, std::vector<int32_t> & path, bool grammar_first) {
+    GGML_ASSERT(idxs.size()    == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
+    GGML_ASSERT(parents.size() == draft.size() && "parents must have one entry per draft token");
+
+    std::vector<llama_token> result;
+
+    path.clear();
+
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+
+    int32_t cur = -1;
+
+    while (true) {
+        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[cur + 1], grammar_first);
+
+        common_sampler_accept(gsmpl, id, true);
+
+        result.push_back(id);
+
+        // an EOG token ends the output, so it is never accepted from the tree (see common_sampler_sample_and_accept_n)
+        if (llama_vocab_is_eog(vocab, id)) {
+            break;
+        }
+
+        int32_t next = cur + 1;
+        while (next < (int32_t) draft.size() && (parents[next] != cur || draft[next] != id)) {
+            next++;
+        }
+
+        if (next == (int32_t) draft.size()) {
+            break;
+        }
+
+        path.push_back(next);
+        cur = next;
+    }
+
+    return result;
+}
+
 static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
     for (size_t k = 0; k < n; ++k) {
         if (data[k].id == id) {
@@ -849,7 +1015,27 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 }
 
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl) {
+    common_sampler_tape tape;
+    if (common_sampler_get_tape(gsmpl, tape)) {
+        return tape.seed;
+    }
+
     return llama_sampler_get_seed(gsmpl->chain);
+}
+
+bool common_sampler_get_tape(const struct common_sampler * gsmpl, common_sampler_tape & tape) {
+    if (!gsmpl) {
+        return false;
+    }
+
+    const auto * smpl = llama_sampler_chain_get(gsmpl->chain, llama_sampler_chain_n(gsmpl->chain) - 1);
+    if (!smpl || smpl->iface != &common_sampler_tape_i) {
+        return false;
+    }
+
+    tape = ((const common_sampler_tape_ctx *) smpl->ctx)->tape;
+
+    return true;
 }
 
 bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl) {

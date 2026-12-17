@@ -34,6 +34,20 @@
 
 struct common_sampler;
 
+// random tape: one fixed uniform u[t, i] per output position t and token id i
+// any reader can look up any value, so a drafter can see the randomness that the target will use
+struct common_sampler_tape {
+    uint32_t seed = 0;
+    int64_t  pos  = 0; // position of the next token to sample
+
+    // log(u[t, id]), always finite and < 0
+    double log_u(int64_t t, llama_token id) const;
+};
+
+// final sampler that selects argmax_i log(u[t, i]) / p_i, ties go to the lowest token id
+// the selected token follows p, same as with dist; each accepted token moves the tape to the next position
+struct llama_sampler * common_sampler_init_tape(uint32_t seed);
+
 // llama_sampler API overloads
 
 // note: can mutate params in some cases
@@ -88,10 +102,20 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 // as above, but verifies by rejection sampling; draft_q holds the draft's candidates per token
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false);
 
+// as above, but the draft is a tree: parents[i] < i is the index of the parent of draft[i], -1 if that is the root
+// idxs[0] is the root (the last sampled token) and idxs[i + 1] is draft[i]
+//
+// follows the sampled tokens down from the root, the first one that is not in the tree ends the walk
+// path receives the draft indices of the accepted tokens: result == draft[path] + 1 more token
+std::vector<llama_token> common_sampler_sample_and_accept_tree(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<int32_t> & parents, std::vector<int32_t> & path, bool grammar_first = false);
+
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
 
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
+
+// get the tape and its current position, returns false if the sampler does not end with a tape (see common_params_sampling::tape)
+bool common_sampler_get_tape(const struct common_sampler * gsmpl, common_sampler_tape & tape);
 
 // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
 bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);

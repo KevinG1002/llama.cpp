@@ -1628,6 +1628,28 @@ done:
     return res;
 }
 
+bool common_context_can_branch(llama_context * ctx) {
+    // a recurrent state cannot hold several branches
+    if (llama_n_seq_max(ctx) < 2 || common_context_can_seq_rm(ctx) != COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
+        return false;
+    }
+
+    common_batch batch(ctx);
+    batch.add(0, 0, { 0, 1 }, true);
+    batch.add(0, 1, 0, true);
+    batch.add(0, 1, 1, true);
+
+    std::vector<float> zeros;
+    common_batch_set_zero_state(batch, llama_get_model(ctx), zeros);
+
+    const int ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+
+    llama_memory_clear(llama_get_memory(ctx), true);
+    llama_synchronize(ctx);
+
+    return ret == 0;
+}
+
 static void common_context_seq_rm(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     auto * mem = llama_get_memory(ctx);
     if (!llama_memory_seq_rm(mem, seq_id, p0, p1)) {
@@ -1739,7 +1761,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     auto cparams = llama_context_default_params();
 
     cparams.n_ctx             = params.n_ctx;
-    cparams.n_seq_max         = params.n_parallel;
+    cparams.n_seq_max         = params.n_parallel + params.n_seq_extra;
     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);

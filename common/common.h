@@ -300,6 +300,8 @@ struct common_params_sampling {
 
     bool backend_sampling = false;
 
+    bool tape = false; // draw the final token from a fixed random tape instead of the dist sampler, see common_sampler_tape
+
     // print the parameters into a string
     std::string print() const;
 };
@@ -338,6 +340,13 @@ struct common_params_model {
     }
 };
 
+// how the draft is sampled and verified
+enum common_speculative_sampling {
+    COMMON_SPECULATIVE_SAMPLING_GREEDY,        // argmax of the draft, verify by match
+    COMMON_SPECULATIVE_SAMPLING_PROBABILISTIC, // sample the draft, verify by rejection
+    COMMON_SPECULATIVE_SAMPLING_ZERO_ENTROPY,  // build a tree from the random tape of the target, verify by match (DFlash2 only)
+};
+
 // draft-model-based speculative decoding parameters
 struct common_params_speculative_draft {
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
@@ -348,7 +357,9 @@ struct common_params_speculative_draft {
 
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
-    bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
+    enum common_speculative_sampling sampling = COMMON_SPECULATIVE_SAMPLING_GREEDY;
+
+    float ze_beta = 0.25f; // zero-entropy: a larger value makes the tree deeper and narrower
 
     common_params_model mparams;
 
@@ -592,6 +603,8 @@ struct common_params {
     bool ctx_shift         = false; // context shift on infinite text generation
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
+
+    int32_t n_seq_extra    = 0; // sequences of the context on top of n_parallel, e.g. for the branches of draft trees
 
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
     bool verbose_prompt    = false; // print prompt tokens before generation
@@ -1078,6 +1091,10 @@ enum common_context_seq_rm_type {
 // check if the llama_context can remove sequences
 // note: clears the memory of the context
 common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx);
+
+// check if the llama_context can decode a tree: sequences that share their first tokens and then branch in the same batch
+// note: clears the memory of the context
+bool common_context_can_branch(llama_context * ctx);
 
 struct common_memory {
     llama_context * ctx_tgt = nullptr;
