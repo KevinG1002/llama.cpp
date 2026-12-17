@@ -4256,10 +4256,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_BACKEND_SAMPLING"));
     add_opt(common_arg(
-        {"--spec-draft-sampling"}, "{greedy,probabilistic,zero-entropy}",
+        {"--spec-draft-sampling"}, "{greedy,probabilistic,zero-entropy,monotone-zero-entropy}",
         "how the draft is sampled: greedy takes its argmax, probabilistic samples it and has "
         "the target verify by rejection sampling, zero-entropy drafts a tree of likely tokens from the "
-        "random numbers that the target will sample with (llama-server and llama-cli with a DFlash2 draft only) (default: greedy)",
+        "random numbers that the target will sample with, monotone-zero-entropy drafts a tree and accepts any token that is at least as "
+        "probable as the one that the target samples, so the output does NOT follow the target distribution "
+        "(both zero-entropy modes: llama-server and llama-cli with a DFlash2 draft only) (default: greedy)",
         [](common_params & params, const std::string & value) {
             if (value == "greedy") {
                 params.speculative.draft.sampling = COMMON_SPECULATIVE_SAMPLING_GREEDY;
@@ -4267,8 +4269,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 params.speculative.draft.sampling = COMMON_SPECULATIVE_SAMPLING_PROBABILISTIC;
             } else if (value == "zero-entropy") {
                 params.speculative.draft.sampling = COMMON_SPECULATIVE_SAMPLING_ZERO_ENTROPY;
+            } else if (value == "monotone-zero-entropy") {
+                params.speculative.draft.sampling = COMMON_SPECULATIVE_SAMPLING_MONOTONE_ZERO_ENTROPY;
             } else {
-                throw std::invalid_argument("invalid value, must be one of: greedy, probabilistic, zero-entropy");
+                throw std::invalid_argument("invalid value, must be one of: greedy, probabilistic, zero-entropy, monotone-zero-entropy");
             }
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_SAMPLING"));

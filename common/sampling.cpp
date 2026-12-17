@@ -599,6 +599,19 @@ static bool grammar_should_apply(struct common_sampler * gsmpl) {
     return true;
 }
 
+static bool grammar_allows(struct common_sampler * gsmpl, llama_token id) {
+    if (!grammar_should_apply(gsmpl)) {
+        return true;
+    }
+
+    llama_token_data       single_token_data       = { id, 1.0f, 0.0f };
+    llama_token_data_array single_token_data_array = { &single_token_data, 1, -1, false };
+
+    llama_sampler_apply(gsmpl->grmr, &single_token_data_array);
+
+    return single_token_data_array.data[0].logit != -INFINITY;
+}
+
 void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, bool is_generated) {
     if (!gsmpl) {
         return;
@@ -777,21 +790,9 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     id = cur_p.data[cur_p.selected].id;
 
-    if (grammar_first || !grammar_should_apply(gsmpl)) {
-        return id;
-    }
-
     // check if it the sampled token fits the grammar (grammar-based rejection sampling)
-    {
-        llama_token_data       single_token_data       = { id, 1.0f, 0.0f };
-        llama_token_data_array single_token_data_array = { &single_token_data, 1, -1, false };
-
-        llama_sampler_apply(grmr, &single_token_data_array);
-
-        const bool is_valid = single_token_data_array.data[0].logit != -INFINITY;
-        if (is_valid) {
-            return id;
-        }
+    if (grammar_first || grammar_allows(gsmpl, id)) {
+        return id;
     }
 
     // resampling:
@@ -882,6 +883,120 @@ std::vector<llama_token> common_sampler_sample_and_accept_tree(struct common_sam
 
         path.push_back(next);
         cur = next;
+    }
+
+    return result;
+}
+
+// check if the token is at least as probable as the one that was just sampled
+static bool is_admissible(struct common_sampler * gsmpl, llama_token id) {
+    const auto & cur_p = gsmpl->cur_p;
+
+    // p is the softmax of the logits, so the logits have the same order and no rounding
+    for (size_t i = 0; i < cur_p.size; ++i) {
+        if (cur_p.data[i].id == id) {
+            const float logit = cur_p.data[i].logit;
+
+            // the candidates can still contain tokens that the grammar rejects
+            return logit != -INFINITY && logit >= cur_p.data[cur_p.selected].logit && grammar_allows(gsmpl, id);
+        }
+    }
+
+    return false;
+}
+
+std::vector<llama_token> common_sampler_sample_and_accept_tree_monotone(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<int32_t> & parents, std::vector<int32_t> & path, bool grammar_first) {
+    GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
+    GGML_ASSERT((parents.empty() || parents.size() == draft.size()) && "parents must have one entry per draft token");
+
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+
+    const int32_t n = (int32_t) draft.size();
+
+    // node 0 is the root, node i + 1 is draft[i]
+    struct node {
+        int32_t depth = 0;
+        common_sampler * smpl = nullptr; // state after the path to this node, null if the node is not reachable
+        llama_token sampled = LLAMA_TOKEN_NULL; // draw of the target after this node
+        std::vector<int32_t> children;
+    };
+
+    std::vector<node> nodes(n + 1);
+    for (int32_t i = 0; i < n; ++i) {
+        const int32_t parent = parents.empty() ? i - 1 : parents[i];
+        GGML_ASSERT(parent >= -1 && parent < i);
+
+        nodes[parent + 1].children.push_back(i + 1);
+    }
+
+    nodes[0].smpl = gsmpl;
+
+    std::vector<common_sampler_ptr> clones;
+
+    int32_t best = 0;
+
+    // parents come first, so this visits each node after the path to it
+    for (int32_t i = 0; i <= n; ++i) {
+        auto & cur = nodes[i];
+        if (!cur.smpl) {
+            continue;
+        }
+
+        if (cur.depth > nodes[best].depth) {
+            best = i;
+        }
+
+        // EOG ends the output
+        if (cur.children.empty() || (i > 0 && llama_vocab_is_eog(vocab, draft[i - 1]))) {
+            continue;
+        }
+
+        cur.sampled = common_sampler_sample(cur.smpl, ctx, idxs[i], grammar_first);
+
+        std::vector<int32_t> next;
+        for (const int32_t child : cur.children) {
+            if (is_admissible(cur.smpl, draft[child - 1])) {
+                next.push_back(child);
+            }
+        }
+
+        // the first child takes over the sampler, because a node with an accepted child is never the end of the path
+        for (size_t j = next.size(); j-- > 0; ) {
+            auto & child = nodes[next[j]];
+
+            child.depth = cur.depth + 1;
+            child.smpl  = cur.smpl;
+            if (j > 0) {
+                clones.emplace_back(common_sampler_clone(cur.smpl));
+                child.smpl = clones.back().get();
+            }
+
+            common_sampler_accept(child.smpl, draft[next[j] - 1], true);
+        }
+    }
+
+    path.clear();
+    for (int32_t i = best; i > 0; i = parents.empty() ? i - 1 : parents[i - 1] + 1) {
+        path.insert(path.begin(), i - 1);
+    }
+
+    std::vector<llama_token> result;
+    for (const int32_t i : path) {
+        result.push_back(draft[i]);
+    }
+
+    common_sampler_copy(nodes[best].smpl, gsmpl);
+
+    if (result.empty() || !llama_vocab_is_eog(vocab, result.back())) {
+        // do not sample twice, that would advance samplers with an internal state
+        llama_token id = nodes[best].sampled;
+        if (id == LLAMA_TOKEN_NULL) {
+            id = common_sampler_sample(gsmpl, ctx, idxs[best], grammar_first);
+        }
+
+        common_sampler_accept(gsmpl, id, true);
+
+        result.push_back(id);
     }
 
     return result;

@@ -1237,7 +1237,7 @@ private:
         return true;
     }
 
-    // adjust params_base for zero-entropy drafts, call before the target context is created
+    // adjust params_base for (monotone) zero-entropy drafts, call before the target context is created
     bool init_spec_ze() {
         const int32_t n_max = params_base.speculative.draft.n_max;
 
@@ -1299,7 +1299,7 @@ private:
 
         params_base = params;
 
-        const bool spec_ze = params_base.speculative.draft.sampling == COMMON_SPECULATIVE_SAMPLING_ZERO_ENTROPY;
+        const bool spec_ze = params_base.speculative.draft.is_zero_entropy();
         const bool split_ctx = spec_ze && !params_base.kv_unified;
         if (spec_ze && !init_spec_ze()) {
             return false;
@@ -5075,6 +5075,14 @@ private:
 
             const bool is_tree = !slot.spec_parents.empty();
 
+            // this applies to every draft of a request that samples from the tape, not only to trees
+            common_sampler_tape tape;
+            const bool is_monotone = params_base.speculative.draft.sampling == COMMON_SPECULATIVE_SAMPLING_MONOTONE_ZERO_ENTROPY &&
+                common_sampler_get_tape(slot.smpl.get(), tape);
+
+            // number of tokens from the target after the accepted draft tokens
+            size_t n_bonus = 1;
+
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
 
@@ -5096,23 +5104,30 @@ private:
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
-                } else if (is_tree) {
+                } else if (is_tree || is_monotone) {
                     std::vector<int32_t> path;
-                    accepted = common_sampler_sample_and_accept_tree(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_parents, path);
-
-                    // from here on only the root and the accepted path matter
-                    std::vector<int32_t> idxs = { spec_i_batch[0] };
-                    for (const int32_t i : path) {
-                        idxs.push_back(spec_i_batch[i + 1]);
-                    }
-                    spec_i_batch = std::move(idxs);
-
-                    if (!common_speculative_process_path(spec.get(), batch.view, slot.id, spec_i_batch)) {
-                        throw std::runtime_error("failed to process the accepted path of the draft tree");
+                    if (is_monotone) {
+                        accepted = common_sampler_sample_and_accept_tree_monotone(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_parents, path);
+                        n_bonus  = accepted.size() - path.size(); // 0 if the path ends with EOG
+                    } else {
+                        accepted = common_sampler_sample_and_accept_tree(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_parents, path);
                     }
 
-                    slot.spec_tree_seqs.end(path, slot.prompt.tokens.pos_next() - 1);
-                    slot.spec_parents.clear();
+                    if (is_tree) {
+                        // from here on only the root and the accepted path matter
+                        std::vector<int32_t> idxs = { spec_i_batch[0] };
+                        for (const int32_t i : path) {
+                            idxs.push_back(spec_i_batch[i + 1]);
+                        }
+                        spec_i_batch = std::move(idxs);
+
+                        if (!common_speculative_process_path(spec.get(), batch.view, slot.id, spec_i_batch)) {
+                            throw std::runtime_error("failed to process the accepted path of the draft tree");
+                        }
+
+                        slot.spec_tree_seqs.end(path, slot.prompt.tokens.pos_next() - 1);
+                        slot.spec_parents.clear();
+                    }
                 } else if (slot.spec_is_replay && slot.use_spec_rejection()) {
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else if (use_rejection) {
@@ -5161,17 +5176,17 @@ private:
                 }
 
                 if (trace > 0) {
-                    SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
+                    SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - n_bonus, n_draft);
                 }
 
-                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                common_speculative_accept(spec.get(), slot.id, accepted.size() - n_bonus);
 
                 slot.spec_draft = std::move(accepted);
             }
 
             const auto ids = std::move(slot.spec_draft);
 
-            size_t n_accepted = ids.size() - 1;
+            size_t n_accepted = ids.size() - n_bonus;
             if (slot.spec_is_replay && n_accepted > 0) {
                 n_accepted--;
             }

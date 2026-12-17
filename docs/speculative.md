@@ -72,7 +72,7 @@ llama-server -m Qwen3-4B.gguf -md Qwen3-4B-DFlash.gguf \
     --spec-type draft-dflash --spec-draft-n-max 15 -fa on --jinja
 ```
 
-`--spec-draft-n-max` is clamped to the draft model's trained block size, except for zero-entropy sampling.
+`--spec-draft-n-max` is clamped to the draft model's trained block size, except for the zero-entropy sampling modes.
 
 See:
 
@@ -109,6 +109,32 @@ Requirements and limitations:
 - Requests with temperature 0, mirostat or adaptive-p do not sample from the tape and use greedy drafts.
 - The draft acceptance rate is lower than for other modes, because at most one branch of a tree is accepted. Compare the number of
   accepted tokens per draft instead.
+
+#### Monotone zero-entropy sampling
+
+> [!WARNING]
+> This mode does **not** preserve the target distribution. The output is different from what the target alone would generate, also
+> in its statistics, and the quality can be lower. Use `zero-entropy` if the output must follow the target distribution.
+
+`--spec-draft-sampling monotone-zero-entropy` is an implementation of MZE from the same paper. Its acceptance rule is less strict
+than the one of `zero-entropy`, to accept longer drafts: a draft token does not have to be the one that the target samples.
+
+- The tree contains the tokens that are the most likely for the draft model. It does not use the random tape, so `--spec-draft-ze-beta`
+  has no effect.
+- At each node of the tree, the target samples a token `z` from the tape as usual. A draft token `a` is accepted if `p(a) >= p(z)`,
+  where `p` is the distribution of the target after all samplers (temperature, penalties, top-p, ...). A grammar must allow `a` too.
+- The longest accepted path is added to the output, followed by the token `z` at its end (unless the path ends with EOG).
+
+So every token of the output is at least as probable as the one that the target would have sampled after the same tokens. This moves
+the output towards more probable tokens, similar to a lower temperature.
+
+```bash
+llama-server -m target.gguf -md dflash2.gguf \
+    --spec-type draft-dflash --spec-draft-sampling monotone-zero-entropy --spec-draft-n-max 15
+```
+
+The requirements and limitations of `zero-entropy` apply. The rule is used for all drafts, also for those of the draftless
+implementations. Requests that do not sample from the tape (see above) are not affected and stay exact.
 
 ### DSpark (`draft-dspark`)
 
@@ -289,10 +315,13 @@ Use exactly one of these options:
 --spec-draft-p-min, --draft-p-min       P
                                         minimum speculative decoding probability (greedy) (default: 0.00)
                                         (env: LLAMA_ARG_SPEC_DRAFT_P_MIN)
---spec-draft-sampling                   {greedy,probabilistic,zero-entropy}
+--spec-draft-sampling                   {greedy,probabilistic,zero-entropy,monotone-zero-entropy}
                                         how the draft is sampled: greedy takes its argmax, probabilistic samples it and has the
                                         target verify by rejection sampling, zero-entropy drafts a tree of likely tokens from the
-                                        random numbers that the target will sample with (DFlash2 only) (default: greedy)
+                                        random numbers that the target will sample with, monotone-zero-entropy drafts a tree and
+                                        accepts any token that is at least as probable as the one that the target samples, so the
+                                        output does NOT follow the target distribution
+                                        (both zero-entropy modes: DFlash2 only) (default: greedy)
                                         (env: LLAMA_ARG_SPEC_DRAFT_SAMPLING)
 --spec-draft-ze-beta                    F
                                         zero-entropy draft sampling: a larger value makes the tree deeper and narrower (default: 0.25)

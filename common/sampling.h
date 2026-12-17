@@ -109,6 +109,14 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 // path receives the draft indices of the accepted tokens: result == draft[path] + 1 more token
 std::vector<llama_token> common_sampler_sample_and_accept_tree(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<int32_t> & parents, std::vector<int32_t> & path, bool grammar_first = false);
 
+// as above, but accepts a draft token if its probability is at least the one of the token that the target samples at the same node
+// this does not preserve the target distribution
+//
+// commits the longest accepted path, ties go to the node with the lowest index, then samples 1 more token at its end
+// a path that ends with EOG gets no extra token: then result == draft[path]
+// parents can be empty: then each draft token follows the previous one
+std::vector<llama_token> common_sampler_sample_and_accept_tree_monotone(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<int32_t> & parents, std::vector<int32_t> & path, bool grammar_first = false);
+
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
 

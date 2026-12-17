@@ -1268,7 +1268,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
 
-        const bool is_ze = this->params.sampling == COMMON_SPECULATIVE_SAMPLING_ZERO_ENTROPY;
+        const bool is_ze = this->params.is_zero_entropy();
         if (is_ze && !is_dflash2) {
             throw std::runtime_error("zero-entropy draft sampling requires a DFlash2 draft model");
         }
@@ -1316,7 +1316,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         this->n_max = is_ze ? n_tree_max : this->params.n_max;
 
         if (is_ze) {
-            LOG_INF("%s: - zero-entropy tree: n_max=%d, depth=%d, beta=%.3f\n", __func__, n_tree_max, this->params.n_max, this->params.ze_beta);
+            if (this->params.sampling == COMMON_SPECULATIVE_SAMPLING_MONOTONE_ZERO_ENTROPY) {
+                LOG_INF("%s: - monotone zero-entropy tree: n_max=%d, depth=%d\n", __func__, n_tree_max, this->params.n_max);
+            } else {
+                LOG_INF("%s: - zero-entropy tree: n_max=%d, depth=%d, beta=%.3f\n", __func__, n_tree_max, this->params.n_max, this->params.ze_beta);
+            }
             if (this->params.p_min > 0.0f) {
                 LOG_WRN("%s: p_min is not used for zero-entropy trees\n", __func__);
             }
@@ -1552,10 +1556,17 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         const int32_t top_k = selector_top_k;
 
+        const bool is_monotone = params.sampling == COMMON_SPECULATIVE_SAMPLING_MONOTONE_ZERO_ENTROPY;
+
         std::vector<double> q(top_k);
         std::vector<double> log_u(top_k);
 
         const auto expand = [&](int32_t state, int32_t depth, std::vector<common_speculative_cand> & cands) {
+            // EOG ends the output, so it has no children
+            if (depth > 0 && llama_vocab_is_eog(vocab, (llama_token) lattice[(size_t) depth * n_embd_dec + state])) {
+                return;
+            }
+
             const float * row    = lattice + (size_t) (depth + 1) * n_embd_dec;
             const float * scores = row + top_k + (size_t) state * top_k;
 
@@ -1566,6 +1577,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 q[k] = std::exp((scores[k] - max_s) / dp.temp);
                 sum += q[k];
             }
+            if (is_monotone) {
+                // the score is q itself, the tape is only used for the verification
+                for (int32_t k = 0; k < top_k; ++k) {
+                    cands.push_back({ (llama_token) row[k], k, std::log(q[k]/sum) });
+                }
+                return;
+            }
+
             for (int32_t k = 0; k < top_k; ++k) {
                 q[k] /= sum;
                 log_u[k] = tape.log_u(tape.pos + depth, (llama_token) row[k]);
@@ -1658,7 +1677,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
                 common_sampler_tape tape;
-                if (params.sampling == COMMON_SPECULATIVE_SAMPLING_ZERO_ENTROPY && dp.result_parents &&
+                if (params.is_zero_entropy() && dp.result_parents &&
                         dp.temp > 0.0f && common_sampler_get_tape(dp.smpl, tape)) {
                     draft_tree(dp, lattice + (size_t) beg * n_embd_dec, n_block_tokens - 1, tape);
                     continue;
@@ -3225,7 +3244,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, params.draft.ctx_dft != nullptr);
     }
 
-    if (params.draft.sampling == COMMON_SPECULATIVE_SAMPLING_ZERO_ENTROPY) {
+    if (params.draft.is_zero_entropy()) {
         bool has_dflash = false;
         for (const auto & config : configs) {
             has_dflash = has_dflash || config.type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;

@@ -345,6 +345,7 @@ enum common_speculative_sampling {
     COMMON_SPECULATIVE_SAMPLING_GREEDY,        // argmax of the draft, verify by match
     COMMON_SPECULATIVE_SAMPLING_PROBABILISTIC, // sample the draft, verify by rejection
     COMMON_SPECULATIVE_SAMPLING_ZERO_ENTROPY,  // build a tree from the random tape of the target, verify by match (DFlash2 only)
+    COMMON_SPECULATIVE_SAMPLING_MONOTONE_ZERO_ENTROPY, // build a tree of likely tokens, accept those at least as probable as the target's draw (DFlash2 only, not exact)
 };
 
 // draft-model-based speculative decoding parameters
@@ -360,6 +361,11 @@ struct common_params_speculative_draft {
     enum common_speculative_sampling sampling = COMMON_SPECULATIVE_SAMPLING_GREEDY;
 
     float ze_beta = 0.25f; // zero-entropy: a larger value makes the tree deeper and narrower
+
+    // the modes that draft a tree and need the target to sample from a random tape
+    bool is_zero_entropy() const {
+        return sampling == COMMON_SPECULATIVE_SAMPLING_ZERO_ENTROPY || sampling == COMMON_SPECULATIVE_SAMPLING_MONOTONE_ZERO_ENTROPY;
+    }
 
     common_params_model mparams;
 
