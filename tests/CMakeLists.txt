@@ -283,6 +283,10 @@ llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
     -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
 set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
 
+llama_build_and_test(test-speculative-zero-entropy.cpp ARGS
+    -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
+set_tests_properties(test-speculative-zero-entropy PROPERTIES FIXTURES_REQUIRED speculative-model)
+
 # Test context state handling across all architectures, using the generated dummy models
 llama_test(
     test-llama-context

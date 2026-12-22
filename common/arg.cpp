@@ -4400,20 +4400,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_BACKEND_SAMPLING"));
     add_opt(common_arg(
-        {"--spec-draft-sampling"}, "{greedy,probabilistic}",
-        string_format("how the draft is sampled: greedy takes its argmax, probabilistic samples it and has "
-                      "the target verify by rejection sampling (default: %s)",
-                      params.speculative.draft.probabilistic ? "probabilistic" : "greedy"),
+        {"--spec-draft-sampling"}, "{greedy,probabilistic,zero-entropy}",
+        "how the draft is sampled: greedy takes its argmax, probabilistic samples it and has "
+        "the target verify by rejection sampling, zero-entropy drafts a tree of likely tokens from the "
+        "random numbers that the target will sample with (llama-server and llama-cli with a DFlash2 draft only) (default: greedy)",
         [](common_params & params, const std::string & value) {
             if (value == "greedy") {
-                params.speculative.draft.probabilistic = false;
+                params.speculative.draft.sampling = COMMON_SPECULATIVE_SAMPLING_GREEDY;
             } else if (value == "probabilistic") {
-                params.speculative.draft.probabilistic = true;
+                params.speculative.draft.sampling = COMMON_SPECULATIVE_SAMPLING_PROBABILISTIC;
+            } else if (value == "zero-entropy") {
+                params.speculative.draft.sampling = COMMON_SPECULATIVE_SAMPLING_ZERO_ENTROPY;
             } else {
-                throw std::invalid_argument("invalid value, must be one of: greedy, probabilistic");
+                throw std::invalid_argument("invalid value, must be one of: greedy, probabilistic, zero-entropy");
             }
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_SAMPLING"));
+    add_opt(common_arg(
+        {"--spec-draft-ze-beta"}, "F",
+        string_format("zero-entropy draft sampling: a larger value makes the tree deeper and narrower, must be > 0 (default: %.2f)",
+                      (double) params.speculative.draft.ze_beta),
+        [](common_params & params, const std::string & value) {
+            const float beta = std::stof(value);
+            if (!std::isfinite(beta) || beta <= 0.0f) {
+                throw std::invalid_argument("invalid value, must be > 0");
+            }
+            params.speculative.draft.ze_beta = beta;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_ZE_BETA"));
     add_opt(common_arg(
         {"--spec-draft-device", "-devd", "--device-draft"}, "<dev1,dev2,..>",
         "comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)\n"

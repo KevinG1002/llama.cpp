@@ -25,6 +25,11 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    if (params.speculative.draft.sampling == COMMON_SPECULATIVE_SAMPLING_ZERO_ENTROPY) {
+        LOG_ERR("%s: zero-entropy draft sampling is not supported by this example, use llama-server\n", __func__);
+        return 1;
+    }
+
     if (params.n_predict < -1) {
         LOG_ERR("%s: --n-predict must be >= -1\n", __func__);
         return 1;

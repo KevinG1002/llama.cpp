@@ -72,7 +72,7 @@ llama-server -m Qwen3-4B.gguf -md Qwen3-4B-DFlash.gguf \
     --spec-type draft-dflash --spec-draft-n-max 15 -fa on --jinja
 ```
 
-`--spec-draft-n-max` is clamped to the draft model's trained block size.
+`--spec-draft-n-max` is clamped to the draft model's trained block size, except for zero-entropy sampling.
 
 DFlash2, DSpark and LiliCorr drafts are DFlash backbones with a head on the block, and the head is read from the draft model.
 `draft-dflash` runs each of them with the driver of its head.
@@ -105,6 +105,38 @@ and the target verifies it by rejection sampling.
 See:
 
 - #27816, #30663
+
+#### Zero-entropy sampling
+
+DFlash2 drafts can be used with `--spec-draft-sampling zero-entropy`, an implementation of ZE from
+[Zero Entropy Speculative Decoding](https://arxiv.org/abs/2612.25280). The target samples with a fixed random tape: one
+random number for each output position and token, derived from the seed of the request. The draft looks up the same numbers, so it
+can tell which tokens the target is likely to sample, not only which tokens are likely. It drafts a tree of them, which the target
+verifies in a single batch.
+
+```bash
+llama-server -m target.gguf -md dflash2.gguf \
+    --spec-type draft-dflash2 --spec-draft-sampling zero-entropy --spec-draft-n-max 15
+```
+
+- `--spec-draft-n-max` is the number of tokens in the tree. The depth of the tree is limited by the trained block size.
+- `--spec-draft-ze-beta` sets how the tree is spent: a larger value makes it deeper and narrower, a smaller one makes it wider.
+- `--spec-draft-p-min` is not used.
+
+The output follows the target distribution. With identical logits it is also the same, token for token, as sampling with the tape
+without a draft. In practice the logits depend slightly on the batch size, as for all speculative modes, so a long output of a
+(quantized) model is likely to select another token at some point. The output for a seed differs from the one of the other sampling
+modes, which do not use the tape.
+
+Requirements and limitations:
+
+- The context must support several sequences that branch in one batch. Recurrent and hybrid targets do not, and fail at startup.
+- It needs `n_parallel * n_max` sequences (at most 256) and a batch size of at least `n_parallel * (n_max + 1)`.
+- It enables the unified KV cache, the full-size SWA cache (`--swa-full`, needs more memory) and disables `--backend-sampling`.
+- It can be combined with the draftless implementations, but not with other draft models or synthetic acceptance.
+- Requests with temperature 0, mirostat or adaptive-p do not sample from the tape and use greedy drafts.
+- The draft acceptance rate is lower than for other modes, because at most one branch of a tree is accepted. Compare the number of
+  accepted tokens per draft instead.
 
 ### DSpark (`draft-dspark`)
 
@@ -319,6 +351,14 @@ Use exactly one of these options:
 --spec-draft-p-min, --draft-p-min       P
                                         minimum speculative decoding probability (greedy) (default: 0.00)
                                         (env: LLAMA_ARG_SPEC_DRAFT_P_MIN)
+--spec-draft-sampling                   {greedy,probabilistic,zero-entropy}
+                                        how the draft is sampled: greedy takes its argmax, probabilistic samples it and has the
+                                        target verify by rejection sampling, zero-entropy drafts a tree of likely tokens from the
+                                        random numbers that the target will sample with (DFlash2 only) (default: greedy)
+                                        (env: LLAMA_ARG_SPEC_DRAFT_SAMPLING)
+--spec-draft-ze-beta                    F
+                                        zero-entropy draft sampling: a larger value makes the tree deeper and narrower (default: 0.25)
+                                        (env: LLAMA_ARG_SPEC_DRAFT_ZE_BETA)
 --spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft  N
                                         max. number of draft model layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)
                                         (env: LLAMA_ARG_N_GPU_LAYERS_DRAFT)

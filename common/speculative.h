@@ -3,7 +3,10 @@
 #include "llama.h"
 #include "common.h"
 
+#include <functional>
+
 struct common_speculative;
+struct common_sampler;
 
 // comma separated list the provided types
 std::string common_speculative_type_name_str(const std::vector<enum common_speculative_type> & types);
@@ -53,6 +56,52 @@ common_speculative * common_speculative_init(common_params_speculative & params,
 
 void common_speculative_free(common_speculative * spec);
 
+// a draft tree is a list of tokens and the index of the parent of each one, -1 for the children of the root
+// the root is the last sampled token and is not part of the list, parents always come before their children
+
+// candidate for a child of a tree node
+struct common_speculative_cand {
+    llama_token id;
+    int32_t     state; // passed back to expand() if the candidate is added to the tree
+    double      score; // log score of the step from the parent
+};
+
+// depth is the depth of the node to expand, 0 for the root (which has state 0)
+using common_speculative_expand_fn = std::function<void(int32_t state, int32_t depth, std::vector<common_speculative_cand> & cands)>;
+
+// best-first tree: repeatedly add the candidate with the highest sum of scores along its path, up to n_max nodes and a depth of n_depth
+// ties go to the parent that was added first, then to the lowest token id
+void common_speculative_build_tree(
+        int32_t n_max, int32_t n_depth, const common_speculative_expand_fn & expand,
+        llama_tokens & tokens, std::vector<int32_t> & parents);
+
+// zero-entropy score of each candidate: log softmax_i(beta*log(u_i)/q_i), -INFINITY where q_i is 0
+// the largest one is the token that the draft distribution q selects with the tape values log_u
+std::vector<double> common_speculative_ze_log_phi(const std::vector<double> & q, const std::vector<double> & log_u, double beta);
+
+// sequences for decoding a draft tree in one batch of the target context
+// each leaf has its own sequence, and these share the cells of their common prefix
+struct common_speculative_tree_seqs {
+    common_speculative_tree_seqs() = default;
+    common_speculative_tree_seqs(llama_context * ctx, llama_seq_id seq_id, llama_seq_id seq_id_extra, int32_t n_extra);
+
+    // prepare the memory to decode the tree after the main sequence
+    // returns the sequences of each batch entry: entry 0 is the root, entry i + 1 is node i
+    std::vector<std::vector<llama_seq_id>> begin(const std::vector<int32_t> & parents);
+
+    // keep only the root (at pos0) and the accepted path (node indices) in the memory
+    void end(const std::vector<int32_t> & path, llama_pos pos0);
+
+    // drop the extra sequences, required when the main sequence changes in any other way than by appending to it
+    void clear();
+
+private:
+    llama_context * ctx = nullptr;
+
+    std::vector<llama_seq_id> seq_ids; // the main sequence, then the extra ones
+    std::vector<llama_seq_id> leaf_of; // sequence that contains the path to node i, set by begin()
+};
+
 struct common_speculative_draft_params {
     // this flag is used to chain the drafts through all the available implementations
     // after the first successful draft from an implementation, we set it
@@ -79,6 +128,11 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // set both to draft a tree with zero-entropy sampling, if the sampler of the target has a tape
+    // result_parents stays empty if the draft is not a tree: then each token follows the previous one
+    std::vector<int32_t>        * result_parents = nullptr;
+    const struct common_sampler * smpl           = nullptr;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -87,7 +141,12 @@ common_speculative_draft_params & common_speculative_get_draft_params(common_spe
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
 
 // process the batch and update the internal state of the speculative context
+// sequences that decoded a tree are skipped, they need common_speculative_process_path() after verification
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+
+// process the entries idxs of the batch, which are the root and the accepted path of the tree of seq_id
+// call it before the next decode of the target context
+bool common_speculative_process_path(common_speculative * spec, const common_batch & batch, llama_seq_id seq_id, const std::vector<int32_t> & idxs);
 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
