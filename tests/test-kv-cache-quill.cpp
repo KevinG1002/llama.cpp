@@ -9,6 +9,7 @@
 #include "../src/llama-arch.h"
 #include "../src/llama-context.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-kv-cache-iswa.h"
 #include "../src/llama-kv-cache-quill.h"
 #include "../src/llama-model.h"
 
@@ -27,7 +28,6 @@ static constexpr uint32_t N_VOCAB   = 128;
 static constexpr uint32_t N_EMBD    = 256;
 static constexpr uint32_t N_HEAD    = 4;
 static constexpr uint32_t N_HEAD_KV = 2;
-static constexpr uint32_t N_LAYER   = 2;
 static constexpr uint32_t N_HEAD_SZ = N_EMBD/N_HEAD;
 static constexpr uint32_t N_CTX     = 1024;
 
@@ -37,6 +37,9 @@ static constexpr uint32_t N_SINK   = 16;
 static constexpr uint32_t N_FUTURE = 96;
 
 static int n_fail = 0;
+
+// layers with a cache that evicts pairs
+static std::vector<uint32_t> evict_layers;
 
 #define CHECK(cond, ...)                                    \
     do {                                                    \
@@ -48,7 +51,7 @@ static int n_fail = 0;
         }                                                   \
     } while (0)
 
-static void set_tensor_data(ggml_tensor * tensor, void * /*userdata*/) {
+static void set_tensor_data(ggml_tensor * tensor, void * userdata) {
     std::mt19937 gen(std::hash<std::string>{}(tensor->name));
     std::normal_distribution<float> dis(0.0f, 1.0f);
 
@@ -59,6 +62,13 @@ static void set_tensor_data(ggml_tensor * tensor, void * /*userdata*/) {
     std::vector<float> data(ggml_nelements(tensor));
     for (float & v : data) {
         v = (is_norm ? 1.0f : 0.0f) + stdev*dis(gen);
+    }
+
+    // Gemma 4 does not scale the attention, the trained weights do it
+    if (*(const llm_arch *) userdata == LLM_ARCH_GEMMA4 && strstr(tensor->name, "attn_q_norm")) {
+        for (float & v : data) {
+            v /= std::sqrt((float) N_HEAD_SZ);
+        }
     }
 
     GGML_ASSERT(tensor->type == GGML_TYPE_F32);
@@ -77,7 +87,7 @@ static llama_model_ptr make_model(llm_arch arch, ggml_backend_dev_t dev) {
     u32(LLM_KV_VOCAB_SIZE,                  N_VOCAB);
     u32(LLM_KV_CONTEXT_LENGTH,              N_CTX);
     u32(LLM_KV_EMBEDDING_LENGTH,            N_EMBD);
-    u32(LLM_KV_BLOCK_COUNT,                 N_LAYER);
+    u32(LLM_KV_BLOCK_COUNT,                 arch == LLM_ARCH_GEMMA4 ? 6 : 2);
     u32(LLM_KV_FEED_FORWARD_LENGTH,         384);
     u32(LLM_KV_ATTENTION_HEAD_COUNT,        N_HEAD);
     u32(LLM_KV_ATTENTION_HEAD_COUNT_KV,     N_HEAD_KV);
@@ -89,6 +99,22 @@ static llama_model_ptr make_model(llm_arch arch, ggml_backend_dev_t dev) {
         f32(LLM_KV_ROPE_SCALING_YARN_LOG_MUL,   1.0f);
         u32(LLM_KV_ROPE_SCALING_ORIG_CTX_LEN,   64);
         f32(LLM_KV_ATTENTION_TEMPERATURE_SCALE, 0.1f);
+    }
+
+    evict_layers = { 0, 1 };
+
+    if (arch == LLM_ARCH_GEMMA4) {
+        // SWA and full attention layers, the last two layers use the KV pairs of the layers 2 and 3
+        const std::vector<uint32_t> pattern = { 1, 0, 1, 0, 1, 0 };
+        evict_layers = { 1, 3 };
+
+        gguf_set_arr_data(gguf.get(), key(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str(), GGUF_TYPE_UINT32, pattern.data(), pattern.size());
+        u32(LLM_KV_ATTENTION_SLIDING_WINDOW,   64);
+        u32(LLM_KV_ATTENTION_SHARED_KV_LAYERS, 2);
+        u32(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, 0);
+        u32(LLM_KV_ATTENTION_KEY_LENGTH_SWA,   N_HEAD_SZ);
+        u32(LLM_KV_ATTENTION_VALUE_LENGTH_SWA, N_HEAD_SZ);
+        f32(LLM_KV_ROPE_FREQ_BASE_SWA,         10000.0f);
     }
 
     std::vector<std::string> tokens(N_VOCAB);
@@ -108,7 +134,7 @@ static llama_model_ptr make_model(llm_arch arch, ggml_backend_dev_t dev) {
     params.devices      = devs;
     params.n_gpu_layers = 99;
 
-    llama_model_ptr model(llama_model_init_from_user(gguf.get(), set_tensor_data, nullptr, params));
+    llama_model_ptr model(llama_model_init_from_user(gguf.get(), set_tensor_data, &arch, params));
     GGML_ASSERT(model);
 
     return model;
@@ -142,8 +168,11 @@ static llama_context_ptr make_ctx(const llama_model_ptr & model, const llama_con
 }
 
 static llama_kv_cache_quill * get_cache(const llama_context_ptr & ctx) {
-    auto * res = dynamic_cast<llama_kv_cache_quill *>(llama_get_memory(ctx.get()));
-    GGML_ASSERT(res);
+    auto * mem = llama_get_memory(ctx.get());
+    if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(mem)) {
+        mem = iswa->get_base();
+    }
+    auto * res = dynamic_cast<llama_kv_cache_quill *>(mem);
     return res;
 }
 
@@ -188,13 +217,24 @@ static std::vector<uint8_t> get_data(const ggml_tensor * t) {
 
 static std::vector<llama_pos> get_all_pos(const llama_kv_cache_quill * kv, uint32_t strm) {
     std::vector<llama_pos> res;
-    for (uint32_t il = 0; il < N_LAYER; ++il) {
+    for (const uint32_t il : evict_layers) {
         for (uint32_t ih = 0; ih < N_HEAD_KV; ++ih) {
             const auto cur = kv->get_retained_pos(strm, il, ih);
             res.insert(res.end(), cur.begin(), cur.end());
         }
     }
     return res;
+}
+
+// part of the retained pairs that are the same
+static double calc_overlap(const std::vector<llama_pos> & a, const std::vector<llama_pos> & b) {
+    GGML_ASSERT(a.size() == b.size());
+    size_t n_same = 0;
+    for (size_t i = 0; i < a.size(); i += N_BUDGET) {
+        const std::set<llama_pos> s(a.begin() + i, a.begin() + i + N_BUDGET);
+        n_same += std::count_if(b.begin() + i, b.begin() + i + N_BUDGET, [&](llama_pos p) { return s.count(p) > 0; });
+    }
+    return (double) n_same/a.size();
 }
 
 //
@@ -218,8 +258,8 @@ static bool capture_queries(ggml_tensor * t, bool ask, void * user_data) {
     auto & capture = *(query_capture *) user_data;
 
     // the RoPE can overwrite its input, so use the data from before it
-    int il = -1;
-    if (t->op == GGML_OP_ROPE && sscanf(t->name, "Qcur-%d", &il) == 1) {
+    if (t->op == GGML_OP_ROPE) {
+        const int il = atoi(strrchr(t->name, '-') + 1);
         GGML_ASSERT(capture.last.size() == ggml_nbytes(t));
 
         auto & dst = capture.data[il];
@@ -306,7 +346,7 @@ static void check_query_stats(const std::vector<float> & q, float rope_scale, co
 }
 
 // ridge leverage scores with the kernel that the random features approximate
-static std::vector<double> calc_exact_scores(const std::vector<float> & k, const std::vector<float> & v, const std::vector<float> & q, float ridge, float bandwidth) {
+static std::vector<double> calc_exact_scores(const std::vector<float> & k, const std::vector<float> & v, const std::vector<float> & q, float kq_scale, float ridge, float bandwidth) {
     const size_t d  = N_HEAD_SZ;
     const size_t n  = k.size()/d;
     const size_t nq = q.size()/d;
@@ -326,7 +366,7 @@ static std::vector<double> calc_exact_scores(const std::vector<float> & k, const
             for (size_t a = 0; a < d; ++a) {
                 sum += k[i*d + a]*(q[t*d + a] - mean[a]);
             }
-            proj[i*nq + t] = sum/std::sqrt((double) nq*d);
+            proj[i*nq + t] = kq_scale*sum/std::sqrt((double) nq);
         }
     }
 
@@ -404,23 +444,24 @@ static void test_selection(const llama_model_ptr & model, float bandwidth) {
 
     auto   ctx = make_ctx(model, params);
     auto * kv  = get_cache(ctx);
+    GGML_ASSERT(kv);
 
     const uint32_t n_full = N_BUDGET + N_CHUNK;
     const auto     tokens = make_tokens(n_full + 1, 1);
 
     decode(ctx, tokens.data(), n_full, 0);
 
-    std::vector<std::vector<uint8_t>> k_data(N_LAYER);
-    std::vector<std::vector<uint8_t>> v_data(N_LAYER);
-    for (uint32_t il = 0; il < N_LAYER; ++il) {
+    std::map<uint32_t, std::vector<uint8_t>> k_data;
+    std::map<uint32_t, std::vector<uint8_t>> v_data;
+    for (const uint32_t il : evict_layers) {
         k_data[il] = get_data(kv->get_k_storage(il));
         v_data[il] = get_data(kv->get_v_storage(il));
     }
     const auto q_data = queries.data;
 
-    std::vector<std::vector<uint8_t>> q_sum(N_LAYER);
-    std::vector<std::vector<uint8_t>> q_cov(N_LAYER);
-    for (uint32_t il = 0; il < N_LAYER; ++il) {
+    std::map<uint32_t, std::vector<uint8_t>> q_sum;
+    std::map<uint32_t, std::vector<uint8_t>> q_cov;
+    for (const uint32_t il : evict_layers) {
         q_sum[il] = get_data(kv->get_q_sum_storage(il));
         q_cov[il] = get_data(kv->get_q_cov_storage(il));
     }
@@ -433,7 +474,7 @@ static void test_selection(const llama_model_ptr & model, float bandwidth) {
 
     double overlap_sum = 0.0;
 
-    for (uint32_t il = 0; il < N_LAYER; ++il) {
+    for (const uint32_t il : evict_layers) {
         const uint32_t n_group = N_HEAD/N_HEAD_KV;
 
         for (uint32_t ih = 0; ih < N_HEAD_KV; ++ih) {
@@ -463,7 +504,7 @@ static void test_selection(const llama_model_ptr & model, float bandwidth) {
 
             q = calc_future_queries(*model, ctx->get_cparams(), il, q, n_full);
 
-            const auto scores = calc_exact_scores(k, v, q, params.kv_evict.quill_ridge, bandwidth);
+            const auto scores = calc_exact_scores(k, v, q, model->arch == LLM_ARCH_GEMMA4 ? 1.0f : 1.0f/std::sqrt((float) N_HEAD_SZ), params.kv_evict.quill_ridge, bandwidth);
 
             std::vector<uint32_t> order(n_pool);
             std::iota(order.begin(), order.end(), 0);
@@ -484,7 +525,7 @@ static void test_selection(const llama_model_ptr & model, float bandwidth) {
         }
     }
 
-    CHECK(overlap_sum/(N_LAYER*N_HEAD_KV) >= 0.9, "average overlap = %.3f", overlap_sum/(N_LAYER*N_HEAD_KV));
+    CHECK(overlap_sum/(evict_layers.size()*N_HEAD_KV) >= 0.9, "average overlap = %.3f", overlap_sum/(evict_layers.size()*N_HEAD_KV));
 }
 
 // each retained cell has the data of the token that it claims to have
@@ -499,7 +540,7 @@ static void test_compaction(const llama_model_ptr & model, ggml_type type) {
     std::map<std::vector<uint32_t>, std::vector<uint8_t>> rows;
 
     auto visit = [&](auto && fn) {
-        for (uint32_t il = 0; il < N_LAYER; ++il) {
+        for (const uint32_t il : evict_layers) {
             for (uint32_t iv = 0; iv < 2; ++iv) {
                 const ggml_tensor * t = iv ? kv->get_v_storage(il) : kv->get_k_storage(il);
 
@@ -566,7 +607,7 @@ static void test_permutation(const llama_model_ptr & model) {
 
         if (permute) {
             std::mt19937 gen(4);
-            for (uint32_t il = 0; il < N_LAYER; ++il) {
+            for (const uint32_t il : evict_layers) {
                 auto data_k = get_data(kv->get_k_storage(il));
                 auto data_v = get_data(kv->get_v_storage(il));
                 const size_t size = ggml_row_size(GGML_TYPE_F16, N_HEAD_SZ);
@@ -617,7 +658,7 @@ static void test_baseline(const llama_model_ptr & model) {
     // a budget for the whole context does not use the cache with eviction
     params = make_params(GGML_TYPE_F16);
     params.kv_evict.budget = N_CTX;
-    CHECK(dynamic_cast<llama_kv_cache_quill *>(llama_get_memory(make_ctx(model, params).get())) == nullptr, "eviction must be off");
+    CHECK(get_cache(make_ctx(model, params)) == nullptr, "eviction must be off");
 }
 
 static void test_state(const llama_model_ptr & model) {
@@ -645,8 +686,15 @@ static void test_state(const llama_model_ptr & model) {
         const uint32_t n_next = 150;
         const auto     res_0  = decode(ctx_0, &tokens[p0], n_next, p0);
         const auto     res_1  = decode(ctx_1, &tokens[p0], n_next, p0);
-        CHECK(res_0 == res_1, "nmse = %.2e after a load (full = %d)", nmse(res_0, res_1), full);
-        CHECK(get_all_pos(get_cache(ctx_0), 0) == get_all_pos(get_cache(ctx_1), 0), "the selection is not the same after a load");
+
+        const double err     = nmse(res_0, res_1);
+        const double overlap = calc_overlap(get_all_pos(get_cache(ctx_0), 0), get_all_pos(get_cache(ctx_1), 0));
+        if (model->hparams.is_swa_any()) {
+            // a load changes the order of the cells in the SWA cache, and so the rounding
+            CHECK(err < 1e-3 && overlap > 0.98, "nmse = %.2e, overlap = %.3f after a load (full = %d)", err, overlap, full);
+        } else {
+            CHECK(err == 0.0 && overlap == 1.0, "nmse = %.2e, overlap = %.3f after a load (full = %d)", err, overlap, full);
+        }
     }
 
     // a state of a cache with another budget
@@ -688,16 +736,6 @@ static void test_sequences(const llama_model_ptr & model) {
     }
     CHECK(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "failed to decode");
 
-    auto calc_overlap = [&](const std::vector<llama_pos> & a, const std::vector<llama_pos> & b) {
-        GGML_ASSERT(a.size() == b.size());
-        size_t n_same = 0;
-        for (size_t i = 0; i < a.size(); i += N_BUDGET) {
-            const std::set<llama_pos> s(a.begin() + i, a.begin() + i + N_BUDGET);
-            n_same += std::count_if(b.begin() + i, b.begin() + i + N_BUDGET, [&](llama_pos p) { return s.count(p) > 0; });
-        }
-        return (double) n_same/a.size();
-    };
-
     CHECK(kv->get_n_evict(0) == 2 && kv->get_n_evict(1) == 1, "n_evict = %u, %u", kv->get_n_evict(0), kv->get_n_evict(1));
 
     // rounding depends on the ubatches, so a pair at the limit can change
@@ -714,8 +752,9 @@ static void test_sequences(const llama_model_ptr & model) {
     CHECK(kv->get_n_evict(2) == kv->get_n_evict(0), "n_evict = %u", kv->get_n_evict(2));
 
     // tokens of the chunk can be removed, the older ones cannot
-    const llama_pos p_min = llama_memory_seq_pos_min(mem, 0);
-    CHECK(p_min == N_BUDGET + 4*N_CHUNK, "pos_min = %d", p_min);
+    const llama_pos p_min = N_BUDGET + 4*N_CHUNK;
+    const llama_pos p_ref = model->hparams.is_swa_any() ? p_min - (llama_pos) model->hparams.n_swa + 1 : p_min;
+    CHECK(llama_memory_seq_pos_min(mem, 0) == p_ref, "pos_min = %d", llama_memory_seq_pos_min(mem, 0));
     CHECK( llama_memory_seq_rm(mem, 0, p_min + 8, -1), "must remove tokens of the chunk");
     CHECK(llama_memory_seq_pos_max(mem, 0) == p_min + 7, "pos_max = %d", llama_memory_seq_pos_max(mem, 0));
     CHECK(!llama_memory_seq_rm(mem, 0, p_min - 1, -1), "must not remove a part of the older tokens");
@@ -753,7 +792,7 @@ int main(int argc, char ** argv) {
             continue;
         }
 
-        for (const llm_arch arch : { LLM_ARCH_LLAMA, LLM_ARCH_MISTRAL3, LLM_ARCH_QWEN2, LLM_ARCH_QWEN3 }) {
+        for (const llm_arch arch : { LLM_ARCH_LLAMA, LLM_ARCH_MISTRAL3, LLM_ARCH_QWEN2, LLM_ARCH_QWEN3, LLM_ARCH_GEMMA4 }) {
             printf("%s, %s\n", ggml_backend_dev_name(dev), llm_arch_name(arch));
 
             const auto model = make_model(arch, dev);

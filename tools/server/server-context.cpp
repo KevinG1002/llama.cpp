@@ -1804,6 +1804,12 @@ private:
         }
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
 
+        if (params_base.kv_evict.type != LLAMA_KV_EVICT_TYPE_NONE && params_base.n_ctx_checkpoints > 0) {
+            // a checkpoint does not have the pairs that were evicted after it
+            SRV_TRC("%s", "context checkpoints are not supported with the KV eviction, disabling\n");
+            params_base.n_ctx_checkpoints = 0;
+        }
+
         if (params_base.n_ctx_checkpoints > 0) {
             SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
                     params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);

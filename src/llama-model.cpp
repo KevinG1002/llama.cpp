@@ -8,6 +8,7 @@
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
 
+#include "llama-context.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-kv-cache-quill.h"
@@ -3226,6 +3227,10 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
         GGML_ASSERT(hparams.is_swa_any());
 
+        if (layers.share && cparams.ctx_other->get_cparams().kv_evict.type != LLAMA_KV_EVICT_TYPE_NONE) {
+            throw std::runtime_error("the KV cache of a context with KV eviction cannot be shared");
+        }
+
         return new llama_kv_cache_iswa(
                 *this,
                 params.no_alloc,
@@ -3241,13 +3246,14 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
                 layers.share ? llama_get_memory(cparams.ctx_other) : nullptr,
                 filter,
                 layers.reuse,
-                layers.share);
+                layers.share,
+                cparams.kv_evict.type == LLAMA_KV_EVICT_TYPE_QUILL ? &cparams : nullptr);
     }
 
     GGML_ASSERT(!hparams.is_swa_any());
 
     if (cparams.kv_evict.type == LLAMA_KV_EVICT_TYPE_QUILL) {
-        return new llama_kv_cache_quill(*this, cparams, params.no_alloc, params.type_k, params.type_v, filter);
+        return new llama_kv_cache_quill(*this, cparams, params.no_alloc, params.type_k, params.type_v, filter, nullptr);
     }
 
     return new llama_kv_cache(

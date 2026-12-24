@@ -2,6 +2,7 @@
 
 #include "llama-impl.h"
 #include "llama-batch.h"
+#include "llama-kv-cache-quill.h"
 #include "llama-model.h"
 
 #include <algorithm>
@@ -26,9 +27,10 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
            llama_memory_t   mem_other,
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
-    const  layer_share_cb & share) :
+    const  layer_share_cb & share,
+      const llama_cparams * cparams_evict) :
     llama_kv_cache_iswa(model, no_alloc, model.hparams, type_k, type_v, v_trans, offload, swa_full, unified,
-            kv_size, n_seq_max, n_ubatch, mem_other, filter, reuse, share) {
+            kv_size, n_seq_max, n_ubatch, mem_other, filter, reuse, share, cparams_evict) {
 }
 
 llama_kv_cache_iswa::llama_kv_cache_iswa(
@@ -47,7 +49,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
            llama_memory_t   mem_other,
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
-    const  layer_share_cb & share) : unified(unified) {
+    const  layer_share_cb & share,
+      const llama_cparams * cparams_evict) : unified(unified), n_swa(hparams.n_swa) {
 
     // chain filters
     const layer_filter_cb filter_base = [&](int32_t il) {
@@ -80,7 +83,9 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         size_swa = size_base;
     }
 
-    LLAMA_LOG_INFO("%s: creating non-SWA KV cache, size = %u cells\n", __func__, size_base);
+    if (!cparams_evict) {
+        LLAMA_LOG_INFO("%s: creating non-SWA KV cache, size = %u cells\n", __func__, size_base);
+    }
 
     llama_memory_t mem_other_base = nullptr;
     if (mem_other) {
@@ -92,10 +97,17 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         mem_other_swa = static_cast<llama_kv_cache_iswa *>(mem_other)->get_swa();
     }
 
-    kv_base = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams, type_k, type_v,
-            v_trans, offload, unified, size_base, n_seq_max,
-            0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share);
+    if (cparams_evict) {
+        auto kv = std::make_unique<llama_kv_cache_quill>(model, *cparams_evict, no_alloc, type_k, type_v, filter_base, reuse);
+
+        kv_quill = kv.get();
+        kv_base  = std::move(kv);
+    } else {
+        kv_base = std::make_unique<llama_kv_cache>(
+                model, no_alloc, hparams, type_k, type_v,
+                v_trans, offload, unified, size_base, n_seq_max,
+                0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share);
+    }
 
     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
 
@@ -111,12 +123,12 @@ void llama_kv_cache_iswa::clear(bool data) {
 }
 
 bool llama_kv_cache_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
-    bool res = true;
+    // the base cache can refuse if it evicted pairs, then nothing must change
+    if (!kv_base->seq_rm(seq_id, p0, p1)) {
+        return false;
+    }
 
-    res = res & kv_base->seq_rm(seq_id, p0, p1);
-    res = res & kv_swa ->seq_rm(seq_id, p0, p1);
-
-    return res;
+    return kv_swa->seq_rm(seq_id, p0, p1);
 }
 
 void llama_kv_cache_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
@@ -140,6 +152,13 @@ void llama_kv_cache_iswa::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p
 }
 
 llama_pos llama_kv_cache_iswa::seq_pos_min(llama_seq_id seq_id) const {
+    if (kv_quill) {
+        // the first removable position of the base cache, as the start of the SWA window that a token there needs
+        const llama_pos p0 = kv_base->seq_pos_min(seq_id);
+
+        return std::max(p0 > 0 ? std::max<llama_pos>(0, p0 - (llama_pos) n_swa + 1) : p0, kv_swa->seq_pos_min(seq_id));
+    }
+
     // the base cache is a superset of the SWA cache, so we can just check the SWA cache
     return kv_swa->seq_pos_min(seq_id);
 }
@@ -157,6 +176,23 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdo
 }
 
 llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
+    if (kv_quill) {
+        // the evictions decide how to split the batch
+        auto ctx_base = kv_quill->init_batch(balloc, n_ubatch, embd_all);
+        if (llama_memory_status_is_fail(ctx_base->get_status())) {
+            return std::make_unique<llama_kv_cache_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+        }
+
+        auto ubatches = static_cast<const llama_kv_cache_quill_context *>(ctx_base.get())->get_ubatches();
+
+        auto sinfos_swa = kv_swa->prepare(ubatches);
+        if (sinfos_swa.empty()) {
+            return std::make_unique<llama_kv_cache_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+        }
+
+        return std::make_unique<llama_kv_cache_iswa_context>(this, std::move(ctx_base), std::move(sinfos_swa), std::move(ubatches));
+    }
+
     // first try simple split
     do {
         if (!unified) {
@@ -304,6 +340,17 @@ llama_kv_cache_iswa_context::llama_kv_cache_iswa_context(
     ctx_base(new llama_kv_cache_context(kv->get_base(), std::move(sinfos_base), this->ubatches)),
     ctx_swa (new llama_kv_cache_context(kv->get_swa (), std::move(sinfos_swa),  this->ubatches)),
     status(llama_memory_status_combine(ctx_base->get_status(), ctx_swa->get_status())) {
+}
+
+llama_kv_cache_iswa_context::llama_kv_cache_iswa_context(
+        llama_kv_cache_iswa * kv,
+        llama_memory_context_ptr ctx_base,
+        slot_info_vec_t sinfos_swa,
+        std::vector<llama_ubatch> ubatches) :
+    ubatches(std::move(ubatches)),
+    ctx_base(std::move(ctx_base)),
+    ctx_swa (new llama_kv_cache_context(kv->get_swa(), std::move(sinfos_swa), this->ubatches)),
+    status(llama_memory_status_combine(this->ctx_base->get_status(), ctx_swa->get_status())) {
 }
 
 llama_kv_cache_iswa_context:: ~llama_kv_cache_iswa_context() = default;

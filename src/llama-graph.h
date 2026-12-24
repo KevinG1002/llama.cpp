@@ -628,6 +628,9 @@ public:
     std::vector<ggml_tensor *> self_k_rot_swa;
     std::vector<ggml_tensor *> self_v_rot_swa;
 
+    // set if the cache of the non-SWA layers evicts pairs
+    const llm_graph_input_kv_quill * quill = nullptr;
+
     const llama_hparams hparams;
     const llama_cparams cparams;
 
@@ -1497,6 +1500,8 @@ struct llm_graph_context {
                     int   il) const;
 
     llm_graph_input_attn_kv_iswa * build_attn_inp_kv_iswa() const;
+
+    llm_graph_input_kv_quill * build_inp_kv_quill(const llama_kv_cache_context * mctx_cur) const;
 
     llm_graph_input_dsv4 * build_inp_dsv4() const;
 

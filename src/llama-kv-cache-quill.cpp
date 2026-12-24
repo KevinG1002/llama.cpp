@@ -182,12 +182,13 @@ void llama_kv_cache_quill::check_support(const llama_model & model, const llama_
         fail("invalid parameters");
     }
 
-    // the archs that were checked: softmax attention over one KV cache and at most one RoPE position per token
+    // the archs that were checked: softmax attention over one KV cache for the non-SWA layers and at most one RoPE position per token
     switch (model.arch) {
         case LLM_ARCH_LLAMA:
         case LLM_ARCH_MISTRAL3:
         case LLM_ARCH_QWEN2:
         case LLM_ARCH_QWEN3:
+        case LLM_ARCH_GEMMA4:
             break;
         default:
             fail(std::string("not supported for architecture ") + llm_arch_name(model.arch));
@@ -208,7 +209,7 @@ void llama_kv_cache_quill::check_support(const llama_model & model, const llama_
     if (!cparams.kv_offload_dir.empty()) {
         fail("not compatible with a KV offload dir");
     }
-    if (hparams.is_swa_any() || hparams.swa_type != LLAMA_SWA_TYPE_NONE || hparams.is_mla() ||
+    if (hparams.is_mla() ||
         hparams.attn_soft_cap || hparams.f_max_alibi_bias != 0.0f || hparams.attn_temp_pow || hparams.n_pos_per_embd() > 1) {
         fail("the attention type of the model is not supported");
     }
@@ -221,6 +222,11 @@ void llama_kv_cache_quill::check_support(const llama_model & model, const llama_
     }
 
     for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        // the cache of a SWA layer has a fixed size, it needs no eviction
+        if (hparams.is_swa(il)) {
+            continue;
+        }
+
         if (hparams.n_embd_head_k(il) % ggml_blck_size(type_k) != 0 || hparams.n_embd_head_v(il) % ggml_blck_size(type_v) != 0) {
             fail("the head size is not a multiple of the block size of the cache type");
         }
@@ -243,7 +249,8 @@ llama_kv_cache_quill::llama_kv_cache_quill(
                      bool   no_alloc,
                 ggml_type   type_k,
                 ggml_type   type_v,
-    const layer_filter_cb & filter) :
+    const layer_filter_cb & filter,
+    const  layer_reuse_cb & reuse) :
     llama_kv_cache(
             model, no_alloc, model.hparams, type_k, type_v,
             /* v_trans   */ false,
@@ -253,7 +260,7 @@ llama_kv_cache_quill::llama_kv_cache_quill(
             /* n_seq_max */ cparams.n_seq_max,
             /* n_swa     */ 0,
             /* swa_type  */ LLAMA_SWA_TYPE_NONE,
-            nullptr, filter, nullptr, nullptr),
+            nullptr, filter, reuse, nullptr),
     cparams(cparams),
     n_budget(get_n_budget(cparams)),
     n_chunk(cparams.kv_evict.chunk),

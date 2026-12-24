@@ -29,7 +29,8 @@ public:
                          bool   no_alloc,
                     ggml_type   type_k,
                     ggml_type   type_v,
-        const layer_filter_cb & filter);
+        const layer_filter_cb & filter,
+        const  layer_reuse_cb & reuse);
 
     ~llama_kv_cache_quill() = default;
 
@@ -199,6 +200,8 @@ public:
             std::vector<std::vector<uint32_t>> evict);
 
     bool apply() override;
+
+    const std::vector<llama_ubatch> & get_ubatches() const { return ubatches; }
 
     void build_query_stats(
             ggml_context * ctx,

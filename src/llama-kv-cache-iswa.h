@@ -11,6 +11,8 @@
 // utilizes two instances of llama_kv_cache
 //   the first instance is for the non-SWA layers of the model and the second instance is for the SWA layers
 
+class llama_kv_cache_quill;
+
 class llama_kv_cache_iswa : public llama_memory_i {
 public:
     llama_kv_cache_iswa(
@@ -28,8 +30,10 @@ public:
                llama_memory_t   mem_other,
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse,
-        const  layer_share_cb & share);
+        const  layer_share_cb & share,
+          const llama_cparams * cparams_evict = nullptr);
 
+    // cparams_evict: if set, the cache of the non-SWA layers evicts pairs
     llama_kv_cache_iswa(
             const llama_model & model,
                          bool   no_alloc,
@@ -46,7 +50,8 @@ public:
                llama_memory_t   mem_other,
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse,
-        const  layer_share_cb & share);
+        const  layer_share_cb & share,
+          const llama_cparams * cparams_evict = nullptr);
 
     ~llama_kv_cache_iswa() = default;
 
@@ -91,10 +96,13 @@ public:
     llama_kv_cache * get_swa () const;
 
 private:
-    const bool unified;
+    const bool     unified;
+    const uint32_t n_swa;
 
     std::unique_ptr<llama_kv_cache> kv_base;
     std::unique_ptr<llama_kv_cache> kv_swa;
+
+    llama_kv_cache_quill * kv_quill = nullptr; // kv_base, if it evicts pairs
 };
 
 class llama_kv_cache_iswa_context : public llama_memory_context_i {
@@ -118,6 +126,13 @@ public:
     llama_kv_cache_iswa_context(
             llama_kv_cache_iswa * kv,
             slot_info_vec_t sinfos_base,
+            slot_info_vec_t sinfos_swa,
+            std::vector<llama_ubatch> ubatches);
+
+    // used when the base cache makes its own batch processing context
+    llama_kv_cache_iswa_context(
+            llama_kv_cache_iswa * kv,
+            llama_memory_context_ptr ctx_base,
             slot_info_vec_t sinfos_swa,
             std::vector<llama_ubatch> ubatches);
 

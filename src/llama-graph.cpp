@@ -784,7 +784,11 @@ void llm_graph_input_kv_quill::set_input(const llama_ubatch * ubatch) {
 }
 
 bool llm_graph_input_kv_quill::can_reuse(const llm_graph_params & params) {
-    mctx = static_cast<const llama_kv_cache_quill_context *>(params.mctx);
+    const auto * mctx_cur = params.model->hparams.swa_type == LLAMA_SWA_TYPE_NONE ?
+        static_cast<const llama_kv_cache_context *>(params.mctx) :
+        static_cast<const llama_kv_cache_iswa_context *>(params.mctx)->get_base();
+
+    mctx = static_cast<const llama_kv_cache_quill_context *>(mctx_cur);
 
     return weight->ne[2] == params.ubatch.n_tokens && keep->ne[3] == mctx->get_n_stream_ubatch();
 }
@@ -3653,25 +3657,29 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
     return inp;
 }
 
+llm_graph_input_kv_quill * llm_graph_context::build_inp_kv_quill(const llama_kv_cache_context * mctx_cur) const {
+    const auto * mctx_quill = static_cast<const llama_kv_cache_quill_context *>(mctx_cur);
+
+    auto inp_quill = std::make_unique<llm_graph_input_kv_quill>(mctx_quill);
+
+    inp_quill->neg_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+    inp_quill->weight  = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, 1, n_tokens);
+    inp_quill->keep    = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, mctx_quill->get_n_stream_ubatch());
+
+    ggml_set_input(inp_quill->neg_pos);
+    ggml_set_input(inp_quill->weight);
+    ggml_set_input(inp_quill->keep);
+
+    return (llm_graph_input_kv_quill *) res->add_input(std::move(inp_quill));
+}
+
 llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv() const {
     const auto * mctx_cur = static_cast<const llama_kv_cache_context *>(mctx);
 
     auto inp = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur);
 
     if (cparams.kv_evict.type == LLAMA_KV_EVICT_TYPE_QUILL) {
-        const auto * mctx_quill = static_cast<const llama_kv_cache_quill_context *>(mctx);
-
-        auto inp_quill = std::make_unique<llm_graph_input_kv_quill>(mctx_quill);
-
-        inp_quill->neg_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
-        inp_quill->weight  = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, 1, n_tokens);
-        inp_quill->keep    = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, mctx_quill->get_n_stream_ubatch());
-
-        ggml_set_input(inp_quill->neg_pos);
-        ggml_set_input(inp_quill->weight);
-        ggml_set_input(inp_quill->keep);
-
-        inp->quill = (llm_graph_input_kv_quill *) res->add_input(std::move(inp_quill));
+        inp->quill = build_inp_kv_quill(mctx_cur);
     }
 
     return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
@@ -4047,6 +4055,13 @@ static ggml_tensor * build_attn_iswa_impl(
 
     const bool is_swa = hparams.is_swa(il);
 
+    // a layer that reuses the pairs of another layer can have fewer rows, it is not in the statistics
+    if (inp->quill && !is_swa && k_cur) {
+        const auto * quill = inp->quill;
+
+        quill->mctx->build_query_stats(ctx0, gf, q_cur, quill->neg_pos, quill->weight, quill->keep, kq_scale, il);
+    }
+
     auto * k_rot = is_swa ? inp->self_k_rot_swa[il] : inp->self_k_rot[il];
     auto * v_rot = is_swa ? inp->self_v_rot_swa[il] : inp->self_v_rot[il];
 
@@ -4378,6 +4393,10 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
 
     inp->self_k_rot_swa = mctx_cur->get_swa()->get_k_rot();
     inp->self_v_rot_swa = mctx_cur->get_swa()->get_v_rot();
+
+    if (cparams.kv_evict.type == LLAMA_KV_EVICT_TYPE_QUILL) {
+        inp->quill = build_inp_kv_quill(mctx_cur->get_base());
+    }
 
     return (llm_graph_input_attn_kv_iswa *) res->add_input(std::move(inp));
 }
