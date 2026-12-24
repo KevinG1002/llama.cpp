@@ -32,6 +32,7 @@ class llama_kv_cache_context;
 class llama_kv_cache_dsa_context;
 class llama_kv_cache_dsa_iswa_context;
 class llama_kv_cache_msa_context;
+class llama_kv_cache_quill_context;
 class llama_kv_cache_dsv4_raw_context;
 class llama_kv_cache_dsv4_context;
 class llama_kv_cache_iswa_context;
@@ -420,6 +421,23 @@ public:
     const llama_cparams cparams;
 };
 
+// statistics of the queries for the KV eviction
+class llm_graph_input_kv_quill : public llm_graph_input_i {
+public:
+    llm_graph_input_kv_quill(const llama_kv_cache_quill_context * mctx) : mctx(mctx) {}
+    virtual ~llm_graph_input_kv_quill() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * neg_pos = nullptr; // I32 [n_batch]           negative positions, to undo the RoPE
+    ggml_tensor * weight  = nullptr; // F32 [1, 1, n_batch]     0 for the tokens that are not in the chunk
+    ggml_tensor * keep    = nullptr; // F32 [1, 1, 1, n_stream] 0 to restart the statistics of a stream
+
+    const llama_kv_cache_quill_context * mctx;
+};
+
 class llm_graph_input_attn_kv : public llm_graph_input_i {
 public:
     llm_graph_input_attn_kv(
@@ -447,6 +465,9 @@ public:
     // note: assumes v_rot^2 == I
     std::vector<ggml_tensor *> self_k_rot;
     std::vector<ggml_tensor *> self_v_rot;
+
+    // set if the cache evicts pairs
+    const llm_graph_input_kv_quill * quill = nullptr;
 
     // note: these have to be copies because in order to be able to reuse a graph, its inputs
     //       need to carry these parameters with them. otherwise, they can point to freed

@@ -373,6 +373,27 @@ extern "C" {
         struct llama_sampler * sampler;
     };
 
+    // eviction of KV pairs, to run long contexts with fewer KV cells [EXPERIMENTAL]
+    enum llama_kv_evict_type {
+        LLAMA_KV_EVICT_TYPE_NONE  = 0,
+        LLAMA_KV_EVICT_TYPE_QUILL = 1, // per KV head, https://arxiv.org/abs/2612.08713
+    };
+
+    struct llama_kv_evict_params {
+        enum llama_kv_evict_type type;
+
+        uint32_t budget;          // pairs that each KV head keeps, 0 = use budget_ratio
+        float    budget_ratio;    // budget as a fraction of the context of a sequence
+        uint32_t chunk;           // tokens between two eviction steps, the cache has budget + chunk cells per sequence
+
+        uint32_t quill_dim;       // number of random features
+        float    quill_ridge;     // ridge, relative to the mean squared norm of the features
+        uint32_t quill_future;    // number of next positions that the score is for
+        float    quill_bandwidth; // scale of the per-head kernel bandwidth, 0 = same bandwidth for all heads
+        uint32_t quill_sink;      // number of first tokens that are always kept
+        uint32_t seed;            // seed of the random features
+    };
+
     // NOTE: changing the default values of parameters marked as [EXPERIMENTAL] may cause crashes or incorrect results in certain configurations
     //       https://github.com/ggml-org/llama.cpp/pull/7544
     struct llama_context_params {
@@ -413,6 +434,8 @@ extern "C" {
         // directory for a file that holds the K/V of the sparse attention layers, mapped to host memory, nullptr = off
         // Linux and macOS only [EXPERIMENTAL]
         const char * kv_offload_dir;
+
+        struct llama_kv_evict_params kv_evict; // [EXPERIMENTAL]
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted

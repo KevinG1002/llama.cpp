@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-kv-cache-quill.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -585,6 +586,16 @@ llama_context::llama_context(
         }
     }
 
+    cparams.kv_evict = params.kv_evict;
+    if (cparams.kv_evict.type != LLAMA_KV_EVICT_TYPE_NONE && !hparams.vocab_only) {
+        llama_kv_cache_quill::check_support(model, cparams, params.type_k, params.type_v);
+
+        if (llama_kv_cache_quill::get_n_budget(cparams) == 0) {
+            LLAMA_LOG_WARN("%s: the KV budget and chunk are not smaller than the context (%u) - disabling the KV eviction\n", __func__, cparams.n_ctx_seq);
+            cparams.kv_evict.type = LLAMA_KV_EVICT_TYPE_NONE;
+        }
+    }
+
     // init the memory module
     if (!hparams.vocab_only) {
         params_mem = {
@@ -1084,6 +1095,10 @@ void llama_context::sched_reserve() {
     // without it that layout costs a full V transpose per layer and token, so recreate the (still empty) memory
     if (fa_auto_disabled && memory) {
         LLAMA_LOG_INFO("%s: flash attention disabled, recreating the memory with transposed V\n", __func__);
+        if (cparams.kv_evict.type != LLAMA_KV_EVICT_TYPE_NONE) {
+            throw std::runtime_error("the KV eviction requires flash attention, which the devices do not support");
+        }
+
         mctx.reset();
         memory.reset();
         memory.reset(model.create_memory(params_mem, cparams));
@@ -4946,6 +4961,18 @@ llama_context_params llama_context_default_params() {
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.kv_offload_dir              =*/ nullptr,
+        /*.kv_evict                    =*/ {
+            /*.type            =*/ LLAMA_KV_EVICT_TYPE_NONE,
+            /*.budget          =*/ 0,
+            /*.budget_ratio    =*/ 0.5f,
+            /*.chunk           =*/ 2048,
+            /*.quill_dim       =*/ 256,
+            /*.quill_ridge     =*/ 0.05f,
+            /*.quill_future    =*/ 512,
+            /*.quill_bandwidth =*/ 0.05f,
+            /*.quill_sink      =*/ 32,
+            /*.seed            =*/ 0,
+        },
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

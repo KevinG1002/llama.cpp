@@ -72,6 +72,8 @@ struct llama_cparams {
     bool embeddings_layer_inp_attn; // extract the input of the layer's attention instead of the layer input
     bool embeddings_nextn_dev;      // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
 
+    llama_kv_evict_params kv_evict; // the type is NONE if the whole context fits in the cache
+
     enum llama_context_type ctx_type;
     enum llama_rope_scaling_type rope_scaling_type;
     enum llama_pooling_type pooling_type;

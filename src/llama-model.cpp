@@ -10,6 +10,7 @@
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
+#include "llama-kv-cache-quill.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-hybrid-idx.h"
@@ -3244,6 +3245,10 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
     }
 
     GGML_ASSERT(!hparams.is_swa_any());
+
+    if (cparams.kv_evict.type == LLAMA_KV_EVICT_TYPE_QUILL) {
+        return new llama_kv_cache_quill(*this, cparams, params.no_alloc, params.type_k, params.type_v, filter);
+    }
 
     return new llama_kv_cache(
             *this,

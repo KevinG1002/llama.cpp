@@ -12,6 +12,7 @@
 #include "llama-kv-cache-dsa.h"
 #include "llama-kv-cache-dsa-iswa.h"
 #include "llama-kv-cache-msa.h"
+#include "llama-kv-cache-quill.h"
 #include "llama-kv-cache-dsv4.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-iswa.h"
@@ -776,6 +777,16 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
     res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
 
     return res;
+}
+
+void llm_graph_input_kv_quill::set_input(const llama_ubatch * ubatch) {
+    mctx->set_input_query_stats(neg_pos, weight, keep, ubatch);
+}
+
+bool llm_graph_input_kv_quill::can_reuse(const llm_graph_params & params) {
+    mctx = static_cast<const llama_kv_cache_quill_context *>(params.mctx);
+
+    return weight->ne[2] == params.ubatch.n_tokens && keep->ne[3] == mctx->get_n_stream_ubatch();
 }
 
 void llm_graph_input_attn_k::set_input(const llama_ubatch * ubatch) {
@@ -3647,6 +3658,22 @@ llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv() const {
 
     auto inp = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur);
 
+    if (cparams.kv_evict.type == LLAMA_KV_EVICT_TYPE_QUILL) {
+        const auto * mctx_quill = static_cast<const llama_kv_cache_quill_context *>(mctx);
+
+        auto inp_quill = std::make_unique<llm_graph_input_kv_quill>(mctx_quill);
+
+        inp_quill->neg_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        inp_quill->weight  = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, 1, n_tokens);
+        inp_quill->keep    = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, mctx_quill->get_n_stream_ubatch());
+
+        ggml_set_input(inp_quill->neg_pos);
+        ggml_set_input(inp_quill->weight);
+        ggml_set_input(inp_quill->keep);
+
+        inp->quill = (llm_graph_input_kv_quill *) res->add_input(std::move(inp_quill));
+    }
+
     return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
 }
 
@@ -3690,6 +3717,12 @@ ggml_tensor * llm_graph_context::build_attn(
         if (cparams.training) {
             mask = build_top_k_mask(mask, top_k, il);
         }
+    }
+
+    if (inp->quill) {
+        const auto * quill = inp->quill;
+
+        quill->mctx->build_query_stats(ctx0, gf, q_cur, quill->neg_pos, quill->weight, quill->keep, kq_scale, il);
     }
 
     if (inp->self_k_rot[il]) {

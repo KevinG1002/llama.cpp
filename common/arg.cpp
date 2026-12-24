@@ -2527,6 +2527,94 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_NO_HOST"));
     add_opt(common_arg(
+        {"--kv-evict"}, "{none,quill}",
+        "evict KV pairs to run a long context with fewer KV cells (default: none)\n"
+        "quill: each KV head keeps its own pairs, needs flash attention and separate cells for each sequence\n"
+        "[(more info)](https://arxiv.org/abs/2612.08713)",
+        [](common_params & params, const std::string & value) {
+            if (value == "none") {
+                params.kv_evict.type = LLAMA_KV_EVICT_TYPE_NONE;
+            } else if (value == "quill") {
+                params.kv_evict.type = LLAMA_KV_EVICT_TYPE_QUILL;
+            } else {
+                throw std::invalid_argument("invalid value");
+            }
+        }
+    ).set_env("LLAMA_ARG_KV_EVICT"));
+    add_opt(common_arg(
+        {"--kv-budget"}, "N",
+        string_format("KV pairs that each head keeps after an eviction: a number of tokens, or a fraction of the context if less than 1 (default: %.2f)", (double) params.kv_evict.budget_ratio),
+        [](common_params & params, const std::string & value) {
+            const float val = std::stof(value);
+            if (!(val > 0.0f)) {
+                throw std::invalid_argument("the value must be positive");
+            }
+            params.kv_evict.budget       = val < 1.0f ? 0 : std::stoul(value);
+            params.kv_evict.budget_ratio = val < 1.0f ? val : params.kv_evict.budget_ratio;
+        }
+    ).set_env("LLAMA_ARG_KV_BUDGET"));
+    add_opt(common_arg(
+        {"--kv-evict-chunk"}, "N",
+        string_format("tokens between two evictions, the KV cache has budget + chunk cells per sequence (default: %u)", params.kv_evict.chunk),
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("the value must be positive");
+            }
+            params.kv_evict.chunk = value;
+        }
+    ).set_env("LLAMA_ARG_KV_EVICT_CHUNK"));
+    add_opt(common_arg(
+        {"--quill-dim"}, "N",
+        string_format("number of random features of the QUILL score (default: %u)", params.kv_evict.quill_dim),
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("the value must be positive");
+            }
+            params.kv_evict.quill_dim = value;
+        }
+    ).set_env("LLAMA_ARG_QUILL_DIM"));
+    add_opt(common_arg(
+        {"--quill-ridge"}, "N",
+        string_format("ridge of the QUILL score, relative to the mean squared norm of the features (default: %.2f)", (double) params.kv_evict.quill_ridge),
+        [](common_params & params, const std::string & value) {
+            params.kv_evict.quill_ridge = std::stof(value);
+        }
+    ).set_env("LLAMA_ARG_QUILL_RIDGE"));
+    add_opt(common_arg(
+        {"--quill-future"}, "N",
+        string_format("number of next positions that the QUILL score is for (default: %u)", params.kv_evict.quill_future),
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("the value must be positive");
+            }
+            params.kv_evict.quill_future = value;
+        }
+    ).set_env("LLAMA_ARG_QUILL_FUTURE"));
+    add_opt(common_arg(
+        {"--quill-bandwidth"}, "N",
+        string_format("scale of the per-head bandwidth of the QUILL score, 0 = same bandwidth for all heads (default: %.2f)", (double) params.kv_evict.quill_bandwidth),
+        [](common_params & params, const std::string & value) {
+            params.kv_evict.quill_bandwidth = std::stof(value);
+        }
+    ).set_env("LLAMA_ARG_QUILL_BANDWIDTH"));
+    add_opt(common_arg(
+        {"--quill-sink"}, "N",
+        string_format("number of first tokens that QUILL always keeps (default: %u)", params.kv_evict.quill_sink),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("the value must not be negative");
+            }
+            params.kv_evict.quill_sink = value;
+        }
+    ).set_env("LLAMA_ARG_QUILL_SINK"));
+    add_opt(common_arg(
+        {"--quill-seed"}, "N",
+        string_format("seed of the random features of the QUILL score (default: %u)", params.kv_evict.seed),
+        [](common_params & params, int value) {
+            params.kv_evict.seed = value;
+        }
+    ).set_env("LLAMA_ARG_QUILL_SEED"));
+    add_opt(common_arg(
         {"-ctk", "--cache-type-k"}, "TYPE",
         string_format(
             "KV cache data type for K\n"
